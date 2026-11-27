@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { mount, flushPromises } from '@vue/test-utils'
 import { ref, nextTick } from 'vue'
 import Finder from '@/components/Finder.vue'
 import type { ApiNode } from '@/protocol/types'
@@ -9,14 +9,17 @@ import type { ConnectionStatus } from '@/composables/useWSHub'
 const mockCurrentPath = ref('/')
 const mockFiles = ref<any[]>([])
 const mockLoading = ref(false)
+const mockLoaded = ref(true)
+const mockLoadError = ref<string | null>(null)
 const mockUploadProgress = ref(0)
 const mockDownloadProgress = ref(0)
 const mockStatus = ref<ConnectionStatus>('connected')
 const mockList = vi.fn(() => Promise.resolve())
-const mockUpload = vi.fn(() => Promise.resolve())
+const mockUpload = vi.fn((_dir: string, _file: File, _options?: { retries?: number }) => Promise.resolve())
 const mockDownload = vi.fn(() => Promise.resolve())
 const mockMkdir = vi.fn(() => Promise.resolve())
 const mockDel = vi.fn(() => Promise.resolve())
+const mockRetry = vi.fn()
 const mockClose = vi.fn()
 
 vi.mock('@/composables/useSFTP', () => ({
@@ -24,6 +27,8 @@ vi.mock('@/composables/useSFTP', () => ({
     currentPath: mockCurrentPath,
     files: mockFiles,
     loading: mockLoading,
+    loaded: mockLoaded,
+    loadError: mockLoadError,
     uploadProgress: mockUploadProgress,
     downloadProgress: mockDownloadProgress,
     status: mockStatus,
@@ -32,6 +37,7 @@ vi.mock('@/composables/useSFTP', () => ({
     download: mockDownload,
     mkdir: mockMkdir,
     del: mockDel,
+    retry: mockRetry,
     close: mockClose,
   }),
 }))
@@ -43,6 +49,7 @@ vi.mock('vue-i18n', () => ({
 vi.mock('@/helper', () => ({
   handleError: vi.fn(),
   handleMsg: vi.fn(),
+  toErrorMessage: (value: unknown) => (value instanceof Error ? value.message : String(value)),
 }))
 
 vi.mock('@/components/CirclePercent.vue', () => ({
@@ -72,6 +79,8 @@ describe('Finder', () => {
     mockCurrentPath.value = '/'
     mockFiles.value = []
     mockLoading.value = false
+    mockLoaded.value = true
+    mockLoadError.value = null
     mockUploadProgress.value = 0
     mockDownloadProgress.value = 0
     mockStatus.value = 'connected'
@@ -295,4 +304,217 @@ describe('Finder', () => {
       expect(wrapper.find('.path-input').exists()).toBe(false)
     })
   })
+
+  describe('drag and drop upload', () => {
+    it('拖动文件时显示落点提示，松手后按当前目录排队上传', async () => {
+      mockCurrentPath.value = '/foo'
+      const wrapper = mountFinder()
+      await nextTick()
+
+      await wrapper.find('.file-manager').trigger('dragenter', {
+        dataTransfer: { types: ['Files'] },
+      })
+      await nextTick()
+      expect(wrapper.find('.drop-overlay').exists()).toBe(true)
+      expect(wrapper.find('.drop-overlay').text()).toContain('finder.drop.title')
+
+      const file = new File(['x'], 'a.txt', { lastModified: 3 })
+      await wrapper.find('.file-manager').trigger('drop', {
+        dataTransfer: { types: ['Files'], files: [file], items: [] },
+      })
+      await flushPromises()
+
+      // 落点是松手那一刻的目录；队列给每一路带 retries: 1（断线后从 .part 续传）
+      expect(mockUpload).toHaveBeenCalledTimes(1)
+      expect(mockUpload.mock.calls[0][0]).toBe('/foo')
+      expect(mockUpload.mock.calls[0][1]).toMatchObject({ name: 'a.txt', size: 1 })
+      expect(mockUpload.mock.calls[0][2]).toEqual({ retries: 1 })
+      expect(wrapper.find('.drop-overlay').exists()).toBe(false)
+      // 全部成功的队列自动收起，结果由通知交代；失败的才留在面板里
+      expect(wrapper.find('.transfer-panel').exists()).toBe(false)
+      expect(mockList).toHaveBeenCalledWith('/foo')
+
+      wrapper.unmount()
+    })
+
+    it('单个文件上传失败时留在面板里，并显示失败原因', async () => {
+      mockCurrentPath.value = '/foo'
+      mockUpload.mockRejectedValueOnce(new Error('权限不足'))
+      const wrapper = mountFinder()
+      await nextTick()
+
+      await wrapper.find('.file-manager').trigger('drop', {
+        dataTransfer: {
+          types: ['Files'],
+          files: [new File(['x'], 'a.txt', { lastModified: 3 })],
+          items: [],
+        },
+      })
+      await flushPromises()
+
+      const panel = wrapper.find('.transfer-panel')
+      expect(panel.exists()).toBe(true)
+      expect(panel.text()).toContain('a.txt')
+      expect(panel.text()).toContain('权限不足')
+      // 失败项可以手动重试，不必重新拖一遍
+      expect(panel.text()).toContain('finder.transfer.retry')
+
+      wrapper.unmount()
+    })
+
+    it('拖文本不算文件拖入：不出现遮罩，也不会触发上传', async () => {
+      const wrapper = mountFinder()
+      await nextTick()
+
+      await wrapper.find('.file-manager').trigger('dragenter', {
+        dataTransfer: { types: ['text/plain'] },
+      })
+      await nextTick()
+
+      expect(wrapper.find('.drop-overlay').exists()).toBe(false)
+      expect(mockUpload).not.toHaveBeenCalled()
+
+      wrapper.unmount()
+    })
+  })
+
+  // 首屏状态 & 右键菜单：空列表 ≠ 空目录，右键要能落到文件/文件夹/空白三种目标
+  describe('initial loading and context menu', () => {
+    const file = (filename: string, is_dir = false) => ({
+      filename, size: 1, mode: '', is_dir, mtime: 0,
+    })
+
+    function menuLabels(): string[] {
+      return Array.from(document.body.querySelectorAll('.context-menu-item'))
+        .map((el) => el.textContent?.trim() ?? '')
+    }
+
+    function rightClick(el: Element): MouseEvent {
+      const event = new MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, clientX: 10, clientY: 10,
+      })
+      el.dispatchEvent(event)
+      return event
+    }
+
+    it('首屏加载中显示转圈而不是空文件夹', async () => {
+      mockLoaded.value = false
+      mockLoading.value = true
+      const wrapper = mountFinder()
+      await nextTick()
+
+      expect(wrapper.find('.loading-spinner').exists()).toBe(true)
+      expect(wrapper.find('.loading').text()).toContain('finder.connecting')
+      expect(wrapper.find('.empty-folder').exists()).toBe(false)
+
+      wrapper.unmount()
+    })
+
+    it('首屏读取失败显示原因和重试按钮，不会永远转圈', async () => {
+      mockLoaded.value = false
+      mockLoading.value = false
+      mockLoadError.value = 'permission denied'
+      const wrapper = mountFinder()
+      await nextTick()
+
+      expect(wrapper.find('.load-error').text()).toContain('finder.loadFailed')
+      expect(wrapper.find('.load-error').text()).toContain('permission denied')
+      await wrapper.find('.load-error button').trigger('click')
+      expect(mockRetry).toHaveBeenCalled()
+
+      wrapper.unmount()
+    })
+
+    it('目录未就绪时拖入不显示遮罩、也不会把文件传到占位路径', async () => {
+      mockLoaded.value = false
+      mockLoading.value = true
+      const wrapper = mountFinder()
+      await nextTick()
+
+      await wrapper.find('.file-manager').trigger('dragenter', {
+        dataTransfer: { types: ['Files'] },
+      })
+      await nextTick()
+      expect(wrapper.find('.drop-overlay').exists()).toBe(false)
+
+      await wrapper.find('.file-manager').trigger('drop', {
+        dataTransfer: {
+          types: ['Files'],
+          files: [new File(['x'], 'a.txt', { lastModified: 3 })],
+          items: [],
+        },
+      })
+      await flushPromises()
+      expect(mockUpload).not.toHaveBeenCalled()
+
+      wrapper.unmount()
+    })
+
+    it('空白处右键：拦掉浏览器菜单，给出刷新/新建/上传', async () => {
+      const wrapper = mountFinder()
+      await nextTick()
+
+      const event = rightClick(wrapper.find('.file-manager').element)
+      await nextTick()
+
+      expect(event.defaultPrevented).toBe(true)
+      expect(menuLabels()).toEqual([
+        'finder.menu.refresh', 'finder.menu.newFolder', 'finder.menu.upload',
+      ])
+
+      wrapper.unmount()
+    })
+
+    it('文件右键：选中该行并给出下载/复制路径/删除', async () => {
+      mockFiles.value = [file('a.txt')]
+      const wrapper = mountFinder()
+      await nextTick()
+
+      const rows = wrapper.findAll('.file-item')
+      // 第一行是 ".." 占位，真实文件从第二行开始
+      rightClick(rows[1].element)
+      await nextTick()
+
+      expect(rows[1].classes()).toContain('selected')
+      expect(menuLabels()).toEqual([
+        'finder.menu.download', 'finder.menu.copyPath', 'finder.menu.delete',
+      ])
+
+      wrapper.unmount()
+    })
+
+    it('文件夹右键：给出打开而不是下载，点打开进入该目录', async () => {
+      mockFiles.value = [file('sub', true)]
+      const wrapper = mountFinder()
+      await nextTick()
+
+      rightClick(wrapper.findAll('.file-item')[1].element)
+      await nextTick()
+      expect(menuLabels()[0]).toBe('finder.menu.open')
+
+      const open = Array.from(document.body.querySelectorAll('.context-menu-item'))
+        .find((el) => el.textContent?.trim() === 'finder.menu.open') as HTMLElement
+      open.click()
+      await flushPromises()
+
+      expect(mockList).toHaveBeenCalledWith('/sub')
+      wrapper.unmount()
+    })
+
+    it('输入框保留原生右键菜单，否则没法粘贴路径', async () => {
+      const wrapper = mountFinder()
+      await nextTick()
+
+      await wrapper.find('.path-navigator').trigger('click')
+      await nextTick()
+      const input = wrapper.find('.path-input').element
+      const event = rightClick(input)
+
+      expect(event.defaultPrevented).toBe(false)
+      expect(menuLabels()).toEqual([])
+
+      wrapper.unmount()
+    })
+  })
 })
+

@@ -22,6 +22,10 @@ npm run deploy
 
 进去以后在左边填服务器地址、端口、用户名，再填密码或者私钥，就能开终端和文件管理。
 
+## 拖入即可上传
+
+文件管理里可以把本地文件或整个文件夹直接拖进去：按原来的目录结构上传到当前远端目录，逐项显示进度。某个文件失败不会连累后面的；链路闪断会自动重试一次，并从远端 `.part` 的断点续传。单个文件仍受 10MB 上限。
+
 ## 然后把默认口令改掉
 
 `admin` / `admin` 是给第一次部署准备的，谁都知道。它能连的是你的服务器，所以请换掉。
@@ -56,6 +60,7 @@ npm run dev      # http://localhost:8787
 
 ## 它做不到的事
 
+- **最多 6 个标签。** 终端、文件管理、批量命令各占一路；每路都是一条独立的 SSH 连接，而 Cloudflare 一个请求最多同时开 6 条出站连接。关掉一个标签就腾出一个位置。
 - **连不了内网。** `10.x`、`192.168.x`、`127.0.0.1` 这类地址会被拒绝，这是防 SSRF 的硬规则。要给内网机器用，得先把它暴露到公网，或者在服务器上开反向通道。
 - **单文件最大 10MB。** 上传下载同一口径。更大的文件请在终端里用 `scp` / `rsync`。
 - **私钥只支持没口令的 OpenSSH 格式。** 带口令的先 `ssh-keygen -p -m OPENSSH -f <私钥文件>` 去掉。
@@ -76,6 +81,7 @@ npm run dev      # http://localhost:8787
 ## 更多
 
 - **[design.md](design.md)** —— 协议怎么走、会话怎么保活、SSH 协议栈改过什么、安全边界在哪、为什么不复用连接。想知道它怎么工作就看这份。
+- **[docs/reliability-report.md](docs/reliability-report.md)** —— 终端与文件管理的稳定性分析、平台约束、本次改动与下一阶段路线。
 - **[README-en.md](README-en.md)** —— English.
 
 这个项目是 [managi-v3](https://github.com/hochenggang/managi-v3)（Go 后端）的 Cloudflare Workers 版，前端两边是同一份源码，重写的是后端通讯层。SSH 协议栈基线来自 [EdgeSSH](https://github.com/aozorae/EdgeSSH)，改动记在 [`src/ssh/VENDOR.md`](src/ssh/VENDOR.md)。

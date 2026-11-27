@@ -140,9 +140,37 @@
         "connected": "已连接",
         "reconnecting": "即将重连",
         "error": "出现错误",
+        "loadFailed": "读取目录失败",
+        "retry": "重试",
+        "copied": "路径已复制",
+        "copyFailed": "复制失败，请手动复制路径",
+        "notReady": "目录还没加载完成，请稍候再试",
+        "menu": {
+            "refresh": "刷新",
+            "newFolder": "新建文件夹",
+            "upload": "上传文件",
+            "open": "打开",
+            "download": "下载",
+            "copyPath": "复制路径",
+            "delete": "删除"
+        },
         "downloaded": "下载完成",
         "uploaded": "上传完成",
         "uploadFailed": "部分文件上传失败",
+        "transfer": {
+            "title": "上传",
+            "queued": "排队中",
+            "failedCount": "{n} 个失败",
+            "retry": "重试失败项",
+            "clear": "关闭上传面板"
+        },
+        "drop": {
+            "title": "松手即可上传",
+            "hint": "上传到 {path}，支持文件与文件夹",
+            "empty": "没有可上传的文件",
+            "skipped": "{n} 个条目被跳过",
+            "truncated": "文件过多，只收了前一部分；请分批拖入"
+        },
         "deleteConfire": "确认删除吗？",
         "ok": "确定",
         "cancle": "取消",

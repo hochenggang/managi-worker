@@ -59,7 +59,7 @@ export function createFakeHub(link: ConnectionStatus = 'connected'): FakeHub {
     protocol: PROTOCOL_VERSION,
     backend: 'fake',
     limits: {
-      max_channels: 16,
+      max_channels: 6,
       max_file_bytes: 10 << 20,
       max_list_entries: 10_000,
       max_remove_depth: 64,
@@ -168,6 +168,11 @@ export function createFakeHub(link: ConnectionStatus = 'connected'): FakeHub {
         // 与真实枢纽一致：摘除通道时了在途请求并放行等窗口者，不留悬等 Promise（已了结的是 no-op）
         for (const r of requests) r.err('通道已关闭')
         flushAcks()
+      },
+      retry: () => {
+        // 只把通道退回 opening，由测试再决定 ready() 还是 fail()
+        chan = 0
+        state.value = 'opening'
       },
     }
 

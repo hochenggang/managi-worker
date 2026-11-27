@@ -58,11 +58,43 @@ const HANDSHAKE_TIMEOUT_MS = 20_000;
 /**
  * 单条 WebSocket 上最多几路通道。
  *
- * 每路通道都是一条独立 SSH 连接（握手 + keepalive），而一个 isolate 能同时持有的
- * 连接数是有限的。不设上限的话，一个客户端开几十个标签就能把额度吃光，
- * 别的连接连握手都排不上——症状是「只有他一个人能用」。
+ * 每路通道都是一条独立的出站 TCP 连接（SSH 握手 + keepalive）。Cloudflare 对
+ * 「一个请求同时打开的出站连接」有硬上限 6 条（Durable Objects 与 Workers 同口径），
+ * 第 7 条会排队等前面的连接让位——而 SSH 是长连接，根本不会让位，表现为握手一直
+ * 不返回。把这里写成 16、界面再按 16 去开标签，结果就是「前 6 个好好的，第 7 个
+ * 开始莫名连不上」，所以上限必须与平台一致。
+ *
+ * 额度语义是「同时打开」：关掉一个标签就立刻腾出一个位置。
  */
-const MAX_CHANNELS = 16;
+const MAX_CHANNELS = 6;
+
+/**
+ * PTY 会话凭据在 Durable Object storage 里的前缀。
+ *
+ * 内存里的 `terminals` 表会随实例被驱逐而消失，storage 不会。留一条凭据的作用不是
+ * 恢复 shell（SSH 连接已经没了），而是让下一条实例能如实说出「会话丢了」，
+ * 而不是默默开一个新 shell 让用户以为接回来了。
+ */
+const PTY_RECORD_PREFIX = 'pty:';
+/** 凭据保留时长：只用于说明「刚才还有会话」，超过这个时间就没有再提示的意义。 */
+const PTY_RECORD_TTL_MS = 30 * 60_000;
+/**
+ * 有活会话时多久唤醒一次实例。
+ *
+ * 出站 TCP socket 只能把 DO 留在内存里 15 分钟（窗口由 socket I/O 重新计时，SSH
+ * keepalive 的 25 秒流量通常已经够用）。alarm 不是靠它续命，而是一次确定的平台级
+ * 唤醒：回收已超期的挂起会话、续写凭据；浏览器在前台还是后台、定时器有没有被掐，
+ * 都不影响这一次唤醒。没有会话时不设这个心跳，只按凭据过期时间安排一次清理。
+ */
+const SESSION_KEEPALIVE_MS = 5 * 60_000;
+
+/** 一条 PTY 会话凭据：只记「哪个节点上的会话、最后更新于何时」。 */
+interface PtyRecord {
+  /** 节点身份（host:port:username），用于拒绝跨节点复用 session_id。 */
+  key: string;
+  updated_at: number;
+  expires_at: number;
+}
 
 export class ManagiSessionDO implements DurableObject {
   private readonly state: DurableObjectState;
@@ -111,6 +143,10 @@ export class ManagiSessionDO implements DurableObject {
     const client = pair[0];
     const server = pair[1];
     this.activeWs = server;
+    // 用 Hibernation API（acceptWebSocket）而不是 ws.accept()：只有 hibernatable 的 socket
+    // 才能在实例被驱逐后仍保持浏览器侧连接，让前端带着 client_id 落回同一个 DO。
+    // 但**刻意不设** setWebSocketAutoResponse：本 DO 还挂着出站 SSH socket，
+    // 自动回复会让实例在空闲时休眠，把内存里的 SSH 连接一起带走。保活交给 alarm。
     this.state.acceptWebSocket(server);
     // 连上就报身份：前端据此判断「服务端是不是我认得的这一版」，
     // 把「部署了新后端、页面还是旧缓存」从灵异事件变成一句可读的错误。
@@ -132,6 +168,119 @@ export class ManagiSessionDO implements DurableObject {
   private resetShutdown(): void {
     this.shutdown = new Promise<never>((_, reject) => { this.rejectShutdown = reject; });
     this.shutdown.catch(() => undefined);
+  }
+
+  // ===== 会话凭据与保活（Durable Object storage + alarm） =====
+  //
+  // 这一节解决的是「实例重启 / 被驱逐之后会发生什么」。内存里的 terminals 表随实例消失，
+  // 但 storage 与 alarm 不会：
+  //   · 凭据让新实例能如实说「上次的 shell 已经接不回来了」，而不是假装重连成功；
+  //   · alarm 让长时间没有浏览器消息时也有一次确定的唤醒，用来回收超期会话、续写凭据；
+  //   · 会话结束后 alarm 退回「按凭据过期时间清理」，不留下永远转的定时器。
+
+  /** alarm 是平台级唤醒：回收超期会话、续写凭据、安排下一次保活。 */
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    for (const [id, session] of this.terminals) {
+      if (!session.isExpired(now)) continue;
+      // 先从表里摘掉，再 dispose：onGone 里的清理不会和本次回收互相踩。
+      this.terminals.delete(id);
+      session.dispose('空闲超时');
+    }
+    const nextExpiry = await this.sweepPtyRecords(now);
+    if (this.terminals.size > 0) {
+      for (const session of this.terminals.values()) await this.writePtyRecord(session, now);
+      await this.armAlarm(now + SESSION_KEEPALIVE_MS);
+      return;
+    }
+    await this.armAlarm(nextExpiry);
+  }
+
+  /** sweepPtyRecords 删除过期凭据，返回剩余凭据中最早的过期时刻（没有则为 null）。 */
+  private async sweepPtyRecords(now: number): Promise<number | null> {
+    let next: number | null = null;
+    try {
+      const records = await this.state.storage.list<PtyRecord>({ prefix: PTY_RECORD_PREFIX });
+      for (const [key, record] of records) {
+        const expires = record?.expires_at;
+        if (typeof expires !== 'number' || expires <= now) {
+          await this.state.storage.delete(key);
+          continue;
+        }
+        next = next === null ? expires : Math.min(next, expires);
+      }
+    } catch (error) {
+      // 清理失败只影响凭据，不影响任何在线会话。
+      logWarn('do.storage.sweep.fail', { reason: messageOf(error) });
+    }
+    return next;
+  }
+
+  /** readPtyRecord 读上一条实例留下的会话凭据；读不到只当作「没有」。 */
+  private async readPtyRecord(id: string): Promise<PtyRecord | null> {
+    try {
+      return (await this.state.storage.get<PtyRecord>(PTY_RECORD_PREFIX + id)) ?? null;
+    } catch (error) {
+      // 凭据只是「说清楚丢失」的辅助信息，不能因为它读不出来就阻断开终端。
+      logWarn('do.storage.get.fail', { session: id, reason: messageOf(error) });
+      return null;
+    }
+  }
+
+  private async writePtyRecord(session: TerminalSession, now = Date.now()): Promise<void> {
+    try {
+      await this.state.storage.put(PTY_RECORD_PREFIX + session.id, {
+        key: session.key,
+        updated_at: now,
+        expires_at: now + PTY_RECORD_TTL_MS,
+      } satisfies PtyRecord);
+    } catch (error) {
+      logWarn('do.storage.put.fail', { session: session.id, reason: messageOf(error) });
+    }
+  }
+
+  private async forgetPty(id: string): Promise<void> {
+    try {
+      await this.state.storage.delete(PTY_RECORD_PREFIX + id);
+    } catch (error) {
+      logWarn('do.storage.delete.fail', { session: id, reason: messageOf(error) });
+    }
+  }
+
+  /** armAlarm 只在需要提前时改写 alarm：更早的清理任务不能被会话心跳推后。 */
+  private async armAlarm(target: number | null): Promise<void> {
+    try {
+      if (target === null) {
+        await this.state.storage.deleteAlarm();
+        return;
+      }
+      const current = await this.state.storage.getAlarm();
+      if (current !== null && current <= target) return;
+      await this.state.storage.setAlarm(target);
+    } catch (error) {
+      logWarn('do.alarm.fail', { reason: messageOf(error) });
+    }
+  }
+
+  /** keepAlive 安排下一次唤醒；storage 调用不阻塞当前消息，放到 waitUntil 收尾。 */
+  private keepAlive(): void {
+    const task = (async () => {
+      if (this.terminals.size > 0) {
+        await this.armAlarm(Date.now() + SESSION_KEEPALIVE_MS);
+        return;
+      }
+      // 没有会话：只留一次凭据清理，不留常驻心跳
+      await this.armAlarm(await this.sweepPtyRecords(Date.now()));
+    })().catch((error) => logWarn('do.alarm.plan.fail', { reason: messageOf(error) }));
+    if (typeof this.state.waitUntil === 'function') this.state.waitUntil(task);
+    else void task;
+  }
+
+  /** onTerminalGone 会话被回收：摘表、删凭据、重排唤醒。 */
+  private onTerminalGone(session: TerminalSession): void {
+    if (this.terminals.get(session.id) === session) this.terminals.delete(session.id);
+    void this.forgetPty(session.id);
+    this.keepAlive();
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -406,9 +555,30 @@ export class ManagiSessionDO implements DurableObject {
           // 响应已写出，现在才回放 scrollback 并开闸：顺序反了前端会先收到
           // 一批还不认识 chan 的字节（被丢掉的正是「我刚跑的命令输出」）。
           existing.release();
+          // 续一次凭据与保活：重连回来之后，驱逐窗口从头开始算。
+          void this.writePtyRecord(existing);
+          this.keepAlive();
           logInfo('do.reattach', { chan, host: target.host, port: target.port, ms: elapsedMs(startedAt) });
           return;
         }
+      }
+    }
+
+    // ② 内存里没有，但 storage 里有凭据：说明上一条实例（部署、驱逐、异常）曾经
+    //    在这台机器上留着一个 shell，而那条 SSH 连接已经随实例消失了。
+    //    这里不尝试恢复（做不到），只记下来，随 open 响应如实告诉前端。
+    let lostFromPrevious = false;
+    if (sessionId) {
+      const record = await this.readPtyRecord(sessionId);
+      if (record) {
+        if (record.key !== key) {
+          this.sendError(ws, chan, seq,
+            `session_id 已属于另一节点，会话不能跨节点复用；请新开一个标签`);
+          return;
+        }
+        lostFromPrevious = true;
+        await this.forgetPty(sessionId);
+        logWarn('do.session.lost', { chan, host: target.host, port: target.port });
       }
     }
 
@@ -434,9 +604,7 @@ export class ManagiSessionDO implements DurableObject {
         sessionId || `${key}#${chan}`,
         key,
         connection,
-        (gone) => {
-          if (this.terminals.get(gone.id) === gone) this.terminals.delete(gone.id);
-        },
+        (gone) => this.onTerminalGone(gone),
       );
       this.terminals.set(session.id, session);
 
@@ -467,8 +635,15 @@ export class ManagiSessionDO implements DurableObject {
       // 通道已就绪：往后再断开就是通道自己的事，不该再回填 open 的 seq。
       settled = true;
       if (this.closed) return;
+      // 先把「这台机器上有一条活会话」落到 storage，再回响应：
+      // 顺序反了，实例恰好在这两步之间重启，下一次就被当成全新会话（丢失无从告知）。
+      await this.writePtyRecord(session);
+      this.keepAlive();
       this.sendControl(ws, 'open', {
         kind: 'pty', chan, chunk_size: PTYHandler.IN_FRAME, window: PTYHandler.WINDOW,
+        // lost 表示「上一条实例留下的会话已经接不回来，这是一个新 shell」。
+        // 前端必须据此换个提示，而不是显示「已恢复之前的会话」。
+        ...(lostFromPrevious ? { lost: true } : {}),
       }, seq);
       session.release();
       logInfo('do.open.ok', { kind: 'pty', chan, host: target.host, port: target.port, ms: elapsedMs(startedAt) });
@@ -476,7 +651,11 @@ export class ManagiSessionDO implements DurableObject {
       this.channels.delete(chan);
       if (sessionId) {
         const dead = this.terminals.get(sessionId);
-        if (dead && dead.connection === conn) this.terminals.delete(sessionId);
+        if (dead && dead.connection === conn) {
+          this.terminals.delete(sessionId);
+          // 半途失败也不能留下「这台上曾有活会话」的假凭据。
+          await this.forgetPty(sessionId);
+        }
       }
       if (conn) {
         try { conn.close(); } catch { /* 已关闭 */ }

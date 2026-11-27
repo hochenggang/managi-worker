@@ -423,6 +423,16 @@ describe('SFTPHandler', () => {
     await expect(handler.beginUpload('/huge', 'a.txt', 1, 1)).resolves.toMatchObject({ offset: 0 });
   });
 
+  it('同一目录连续上传只枚举一次（拖入多文件不被清残片拖成 N 次全目录扫描）', async () => {
+    const { handler } = await ready();
+
+    await handler.beginUpload('/bulk', 'a.txt', 1, 1);
+    await handler.beginUpload('/bulk', 'b.txt', 2, 2);
+
+    expect(client.openDirCalls.filter((path) => path === '/bulk')).toHaveLength(1);
+    expect(client.createdDirs.filter((path) => path === '/bulk')).toHaveLength(1);
+  });
+
   it('mkdir -p：绝对路径逐级创建，已存在的层级跳过', async () => {
     const { handler } = await ready();
     client.stats.set('/a', dirAttrs());

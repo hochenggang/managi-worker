@@ -4,8 +4,8 @@
 // 断线重连由枢纽负责：通道重开成功后把用户当前所在目录重新列出来即可。
 // 文件内容一律走这条 WS（没有第二条 HTTP 通道），所以上传下载都设同一个 10MB 上限。
 
-import { computed, ref, watch } from 'vue'
-import { uiStatus, useWSHub } from './useWSHub'
+import { computed, ref, watch, type Ref } from 'vue'
+import { uiStatus, useWSHub, type ChannelState } from './useWSHub'
 import { handleError, toErrorMessage } from '@/helper'
 import type { ErrorData, OpenResponse, OpenSFTP } from '@/protocol/ws'
 import type { DownloadData, LSData, SFTPFile, UploadData } from '@/protocol/sftp'
@@ -17,6 +17,13 @@ export const MAX_FILE_BYTES = 10 * 1024 * 1024
 // FLAG_END 空帧的载荷：只用来表达「写完了，请落定」。
 const NO_BYTES = new Uint8Array(0)
 
+export interface UploadOptions {
+  /** 失败后的重试次数（不含首次）。服务端保留 .part 并从偏移续传，所以重试不是重头再来。 */
+  retries?: number
+  /** 每次重试前，等通道重连就绪的预算。 */
+  retryTimeoutMs?: number
+}
+
 type StreamKind = 'upload' | 'download'
 
 interface Stream {
@@ -27,7 +34,12 @@ interface Stream {
 export function useSFTP(node: ApiNode) {
   const currentPath = ref('/')
   const files = ref<SFTPFile[]>([])
-  const loading = ref(false)
+  // 首屏就是"正在连"，不是空文件夹：空列表和"还没读到"在界面上必须是两种状态。
+  const loading = ref(true)
+  /** 第一次 ls 成功之前都算"未就绪"：这期间的空列表不代表目录为空。 */
+  const loaded = ref(false)
+  /** 最近一次目录读取失败的原因，用于首屏失败时给出可重试的错误态。 */
+  const loadError = ref<string | null>(null)
   const uploadProgress = ref(0)
   const downloadProgress = ref(0)
 
@@ -44,6 +56,8 @@ export function useSFTP(node: ApiNode) {
   let downloadName = 'download'
   let openedOnce = false
   let hostKeyWarned = false
+  /** 服务端报的起始目录：首屏读取失败后重试要回到它，而不是猜一个 '/'。 */
+  let startPath = '/'
 
   const channel = hub.attach({
     openData: (): OpenSFTP => ({ kind: 'sftp', node }),
@@ -55,9 +69,14 @@ export function useSFTP(node: ApiNode) {
         handleError(`首次连接已记录主机指纹 ${resp.host_key.fingerprint}，请核对是否与该服务器一致`)
       }
       // 首开用服务端报的 home：硬编码 '/' 会让没有根目录读权限的账号一进来就报错。
-      // 重连后回到用户当前所在目录，而不是把他弹回主目录。
-      const target = openedOnce ? currentPath.value : resp.home || '/'
+      // 重连后回到用户当前所在目录；但首屏还没读成功时要回 startPath（那次 home），
+      // 不能因为 openedOnce 已经置位就退回占位的 '/'。
+      const target = loaded.value
+        ? currentPath.value
+        : (openedOnce ? startPath : resp.home || '/')
       openedOnce = true
+      startPath = target
+      loadError.value = null
       list(target).catch((e) => handleError(toErrorMessage(e)))
     },
     onData: (payload, end) => {
@@ -93,6 +112,11 @@ export function useSFTP(node: ApiNode) {
         settleStream(streamErr)
       } else {
         handleError(message)
+        // 首屏还没读到目录时，把真实原因留给错误态，用户才知道该改密码还是查网络
+        if (!loaded.value) {
+          loading.value = false
+          loadError.value = message
+        }
       }
     },
   })
@@ -100,6 +124,26 @@ export function useSFTP(node: ApiNode) {
   // 断线/通道重开：在途传输判失败。服务端保留了 .part，重连后重发同一文件即从续传点继续。
   const stopStateWatch = watch(channel.state, (s) => {
     if (s !== 'open') settleStream(new Error('连接已断开'))
+    if (loaded.value) return
+    // 首屏还没读到目录：通道在开就继续转圈，通道失败就换成可重试的错误态，
+    // 不能把"正在连接"永远挂在屏幕上。
+    if (s === 'opening') {
+      loading.value = true
+      loadError.value = null
+    } else if (s === 'error') {
+      loading.value = false
+      // onNotify 可能已经把真实原因（密码错/目标不可达）写进来了，别用泛泛的一句话盖掉它
+      if (!loadError.value) loadError.value = 'SFTP 通道打开失败，无法读取目录'
+    }
+  })
+
+  // 链路层重试次数耗尽时通道会一直停在 opening；文件管理不能陪着无限转圈。
+  const stopHubWatch = watch(hub.status, (s) => {
+    if (loaded.value) return
+    if (s === 'failed') {
+      loading.value = false
+      if (!loadError.value) loadError.value = 'WebSocket 连接失败，无法打开文件管理'
+    }
   })
 
   const status = computed(() => uiStatus(hub.status.value, channel.state.value))
@@ -145,17 +189,30 @@ export function useSFTP(node: ApiNode) {
 
   // ===== 目录操作 =====
 
+  // 同一路通道上连续翻目录时，先发的 ls 可能后回；只认最后一次请求的结果。
+  let listSeq = 0
+
   async function list(path: string): Promise<void> {
     if (!path) throw new Error('路径不能为空')
+    const seq = ++listSeq
     loading.value = true
     try {
       const d = await channel.request<LSData>('ls', { path })
+      if (seq !== listSeq) return
       files.value = d?.files ?? []
       currentPath.value = d?.path || path
+      loaded.value = true
+      loadError.value = null
       // 服务端有条目上限。不说出来的话，用户会以为目录里就这么多东西。
       if (d?.truncated) handleError('目录条目过多，只显示了前一部分；请用终端查看全部')
+    } catch (error) {
+      // 旧请求的失败是上一页的事，不能覆盖新页面的列表与错误态。
+      if (seq !== listSeq) return
+      // 失败原因留给首屏错误态；已经加载过目录的，旧列表继续显示，由调用方弹通知。
+      loadError.value = toErrorMessage(error)
+      throw error
     } finally {
-      loading.value = false
+      if (seq === listSeq) loading.value = false
     }
   }
 
@@ -169,11 +226,37 @@ export function useSFTP(node: ApiNode) {
 
   // ===== 上传：upload 请求 → 数据面分片 → FLAG_END 落定 → upload_end =====
 
-  async function upload(remoteDir: string, file: File): Promise<void> {
+  /**
+   * upload 上传一个文件。
+   *
+   * 默认只尝试一次；`retries > 0` 时在链路类失败后等通道重连、再发一次同样的
+   * beginUpload —— 服务端按 (size, mtime) 认出旧 .part，从已落盘的偏移继续。
+   * 参数类失败（超限、切片非法）不重试：再试一次只会得到同一句错误。
+   */
+  async function upload(remoteDir: string, file: File, options: UploadOptions = {}): Promise<void> {
     // 与下载同一口径：超上限直接说清楚，不把 10MB 的文件切成几千片再被服务端拒绝。
     if (file.size > MAX_FILE_BYTES) {
       throw new Error(`文件 ${formatSize(file.size)}，超过上传上限 ${MAX_FILE_BYTES / 1024 / 1024}MB`)
     }
+    const retries = Math.max(0, Math.floor(options.retries ?? 0))
+    let lastError: Error | null = null
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      if (attempt > 0) {
+        // 断线后通道在后台重开；没它就发 beginUpload 只会拿到「通道尚未就绪」。
+        await waitChannelOpen(channel.state, options.retryTimeoutMs ?? 20_000)
+      }
+      try {
+        await uploadOnce(remoteDir, file)
+        return
+      } catch (error) {
+        lastError = toError(error)
+        if (attempt >= retries || !isRetryable(lastError)) throw lastError
+      }
+    }
+    throw lastError ?? new Error('上传失败')
+  }
+
+  async function uploadOnce(remoteDir: string, file: File): Promise<void> {
     uploadProgress.value = 0
     streamErr = null
     const done = startStream('upload')
@@ -230,21 +313,68 @@ export function useSFTP(node: ApiNode) {
     }
   }
 
+  /** retry 首屏失败后的手动重试：通道已经开着就重新读目录，通道坏了就重开它。
+   *  这条路径不重开标签页，也不会把已经可用的旧列表清空。 */
+  function retry(): void {
+    // 通道还在 opening 时通常已有重开在途；但整条链路重试耗尽（hub failed）时
+    // 通道会一直卡在 opening，这时必须允许用户手动再连一次。
+    if (channel.state.value === 'opening' && hub.status.value !== 'failed') return
+    loadError.value = null
+    loading.value = true
+    if (channel.state.value === 'open') {
+      list(loaded.value ? currentPath.value : startPath)
+        .catch((e) => handleError(toErrorMessage(e)))
+      return
+    }
+    channel.retry()
+  }
+
   function close(): void {
     stopStateWatch()
+    stopHubWatch()
     settleStream(new Error('文件管理已关闭'))
     channel.close()
   }
 
   return {
-    currentPath, files, loading, uploadProgress, downloadProgress,
-    status, list, upload, download, mkdir, del, close,
+    currentPath, files, loading, loaded, loadError,
+    uploadProgress, downloadProgress,
+    status, list, upload, download, mkdir, del, retry, close,
   }
 }
 
 /** percent 进度百分比：封顶 100（续传点与分片边界不总是对齐），总量未知时给 0。 */
 function percent(done: number, total: number): number {
   return total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
+}
+
+/** waitChannelOpen 等通道重连就绪；已经就绪时立即返回。
+ *  重试用它挡住「连接刚断就再发一次」——那时候 request 只会拿到「通道尚未就绪」。 */
+function waitChannelOpen(state: Ref<ChannelState>, timeoutMs: number): Promise<void> {
+  if (state.value === 'open') return Promise.resolve()
+  if (state.value === 'error') return Promise.reject(new Error('通道打开失败，已停止重试'))
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let stop: (() => void) | null = null
+    const settle = (error?: Error): void => {
+      if (timer) clearTimeout(timer)
+      stop?.()
+      if (error) reject(error)
+      else resolve()
+    }
+    timer = setTimeout(() => settle(new Error('通道重连超时，已停止重试')), timeoutMs)
+    stop = watch(state, (next) => {
+      if (next === 'open') settle()
+      else if (next === 'error') settle(new Error('通道打开失败，已停止重试'))
+    })
+  })
+}
+
+/** isRetryable 判断一次上传失败是否值得重试。
+ *  链路/通道层的失败能靠重连 + .part 续传恢复；参数与上限类错误重试只会得到同一句话。 */
+function isRetryable(error: Error): boolean {
+  if (/超过上传上限|非法切片大小|上一个传输尚未完成|路径不能为空/.test(error.message)) return false
+  return /连接|断开|通道|超时|会话不可用|未就绪|网络|socket|reset|closed|timeout/i.test(error.message)
 }
 
 /** formatSize 把字节数说成人能看懂的大小（与后端 formatMB 同口径）。 */

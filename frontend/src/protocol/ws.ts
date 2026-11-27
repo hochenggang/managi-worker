@@ -92,6 +92,9 @@ export interface OpenResponse {
   kind: Kind
   chan: number
   reattached?: boolean
+  /** 上一条后端实例留下的会话已无法接回（实例重启/被驱逐），这是一条新 shell。
+   *  与 reattached 互斥：前端必须把「恢复成功」和「换了新 shell」说成两件不同的事。 */
+  lost?: boolean
   home?: string
   chunk_size?: number
   window?: number

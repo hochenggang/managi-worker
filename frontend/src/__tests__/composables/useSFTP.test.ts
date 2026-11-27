@@ -78,6 +78,105 @@ describe('useSFTP', () => {
     expect(fake.channel().spec.openData()).toEqual({ kind: 'sftp', node })
   })
 
+  // 首屏没读到目录之前不能把空列表当"空文件夹"
+  it('首次 ls 成功前 loading=true、loaded=false；成功后两者翻转', async () => {
+    const { s, chan } = mountSFTP('/home/user')
+    expect(s.loading.value).toBe(true)
+    expect(s.loaded.value).toBe(false)
+
+    chan.lastRequest('ls').ok({ path: '/home/user', files: [] })
+    await nextTick()
+
+    expect(s.loading.value).toBe(false)
+    expect(s.loaded.value).toBe(true)
+    expect(s.loadError.value).toBeNull()
+  })
+
+  it('首次 ls 失败落成可重试的错误态；重试沿用服务端 home 而不是 /', async () => {
+    const { s, chan } = mountSFTP('/srv/data')
+    chan.lastRequest('ls').err('permission denied')
+    await nextTick()
+
+    expect(s.loading.value).toBe(false)
+    expect(s.loaded.value).toBe(false)
+    expect(s.loadError.value).toContain('permission denied')
+
+    s.retry()
+    expect(chan.lastRequest('ls').data).toEqual({ path: '/srv/data', chan: 1 })
+    chan.lastRequest('ls').ok({ path: '/srv/data', files: [] })
+    await nextTick()
+    expect(s.loaded.value).toBe(true)
+  })
+
+  it('通道本身打不开时进入错误态，重试会要求枢纽重开通道', async () => {
+    const s = withSetup(() => useSFTP(node))
+    const chan = fake.channel()
+    expect(s.loading.value).toBe(true)
+
+    chan.fail()
+    await nextTick()
+    expect(s.loading.value).toBe(false)
+    expect(s.loaded.value).toBe(false)
+    expect(s.loadError.value).toContain('SFTP 通道打开失败')
+
+    s.retry()
+    // retry 不自己造连接：把 state 交回 opening，等待枢纽重开
+    expect(chan.state.value).toBe('opening')
+    expect(s.loading.value).toBe(true)
+  })
+
+  it('连续翻目录时只认最后一次 ls：先发后回的旧结果不能覆盖新目录', async () => {
+    const { s, chan } = mountSFTP('/home')
+    chan.lastRequest('ls').ok({ path: '/home', files: [] })
+    await nextTick()
+
+    const slow = s.list('/a')
+    const fast = s.list('/b')
+    const req = (path: string) => [...chan.requests].reverse().find((r) => r.data.path === path)!
+    req('/b').ok({ path: '/b', files: [{ filename: 'b.txt', size: 1, mode: '', is_dir: false, mtime: 0 }] })
+    await fast
+    req('/a').ok({ path: '/a', files: [{ filename: 'a.txt', size: 1, mode: '', is_dir: false, mtime: 0 }] })
+    await slow
+
+    expect(s.currentPath.value).toBe('/b')
+    expect(s.files.value.map((f) => f.filename)).toEqual(['b.txt'])
+  })
+
+  it('旧请求失败也不覆盖当前目录的列表和错误态', async () => {
+    const { s, chan } = mountSFTP('/home')
+    chan.lastRequest('ls').ok({ path: '/home', files: [] })
+    await nextTick()
+
+    const slow = s.list('/a')
+    const fast = s.list('/b')
+    const req = (path: string) => [...chan.requests].reverse().find((r) => r.data.path === path)!
+    req('/b').ok({ path: '/b', files: [] })
+    await fast
+    req('/a').err('permission denied')
+    await slow
+
+    expect(s.currentPath.value).toBe('/b')
+    expect(s.loadError.value).toBeNull()
+  })
+
+  it('链路重试耗尽（hub failed）时首屏不能一直转圈', async () => {
+    const s = withSetup(() => useSFTP(node))
+    expect(s.loaded.value).toBe(false)
+    expect(s.loading.value).toBe(true)
+
+    fake.status.value = 'failed'
+    await nextTick()
+
+    expect(s.loading.value).toBe(false)
+    expect(s.loadError.value).toContain('WebSocket 连接失败')
+
+    // 链路 failed 时通道可能仍停在 opening，retry 不能被这个状态挡回去
+    s.retry()
+    expect(s.loadError.value).toBeNull()
+    expect(s.loading.value).toBe(true)
+    expect(fake.channel().state.value).toBe('opening')
+  })
+
   // 硬编码 '/' 起步会让没有根目录读权限的账号一进来就报错
   it('通道就绪后按服务端报出的 home 列首个目录', async () => {
     const { s, chan } = mountSFTP('/srv/data')
@@ -217,6 +316,37 @@ describe('useSFTP', () => {
     chan.lastRequest('upload').ok({ offset: 0, chunk_size: 0 })
     await expect(p).rejects.toThrow(/非法切片大小/)
     expect(chan.frames).toHaveLength(0)
+  })
+
+  // 链路抖一下就把整个文件判死，是拖入上传最恼人的失败模式：
+  // 服务端 .part 还在，重试一次就能从断点续上。
+  it('upload 链路类失败后重试一次，并从服务端给出的 offset 续传', async () => {
+    const { s, chan } = mountSFTP()
+    await settleAutoList(chan, '/home/user')
+
+    const p = s.upload('/r', file('t.bin', 8), { retries: 1 })
+    chan.lastRequest('upload').err('连接已断开')
+
+    await vi.waitFor(() => expect(chan.requests.filter((r) => r.type === 'upload')).toHaveLength(2))
+    chan.requests.filter((r) => r.type === 'upload')[1].ok({ offset: 4, chunk_size: 4 })
+    await vi.waitFor(() => expect(chan.frames.length).toBe(2))
+    expect(chan.frames.map((f) => [f.payload.byteLength, f.end])).toEqual([
+      [4, false],
+      [0, true],
+    ])
+
+    chan.emit('upload_end', { size: 8 })
+    await expect(p).resolves.toBeUndefined()
+  })
+
+  it('参数类失败不重试：上限/非法切片只会得到同一句错误', async () => {
+    const { s, chan } = mountSFTP()
+    await settleAutoList(chan, '/home/user')
+
+    const p = s.upload('/r', file('t.bin', 8), { retries: 3 })
+    chan.lastRequest('upload').ok({ offset: 0, chunk_size: 0 })
+    await expect(p).rejects.toThrow(/非法切片大小/)
+    expect(chan.requests.filter((r) => r.type === 'upload')).toHaveLength(1)
   })
 
   // 交错两路字节流只会得到内容错乱的文件：一路通道同时只跑一路

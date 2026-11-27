@@ -114,11 +114,21 @@ export function useTerminal(container: HTMLElement, node: ApiNode) {
       rows: term.rows,
     }),
     onOpen: (resp: OpenResponse) => {
+      const wasOpened = openedOnce
       openedOnce = true
       if (resp.chunk_size) frameBudget = resp.chunk_size
       if (resp.reattached) {
         term.write(CLEAR_SCREEN)
         term.writeln('\x1b[32m[已恢复之前的会话]\x1b[0m')
+      } else if (resp.lost) {
+        // 后端实例重启/被驱逐，旧 shell 已经跟着没了。这里**不擦屏**：
+        // 屏上留着的是用户之前的输出，擦掉才是真的丢信息。
+        // 只把「为什么提示符变了」说清楚，别让它看起来像一次成功的重连。
+        term.writeln('\x1b[33m[后端实例已重启，之前的会话无法接回，已为你新开一个 shell]\x1b[0m')
+      } else if (wasOpened) {
+        // 既不是接回、也没有 lost：多半是挂起超过 60s 被 TTL 回收了。
+        // 同样是新 shell，同样要说出来——否则用户以为旧命令还在跑。
+        term.writeln('\x1b[33m[之前的会话已结束（空闲超时或断开过久），这是新开的 shell]\x1b[0m')
       }
     },
     onData: (payload, end) => {

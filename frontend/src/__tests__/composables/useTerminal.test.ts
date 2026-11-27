@@ -258,6 +258,25 @@ describe('useTerminal', () => {
     expect(mockTerminal.writeln).toHaveBeenCalledWith(expect.stringContaining('已恢复之前的会话'))
   })
 
+  it('onOpen lost: 不擦屏（旧输出还在），明确说旧会话接不回来', () => {
+    withSetup(() => useTerminal(document.createElement('div'), node))
+    mockTerminal.write.mockClear()
+    mockTerminal.writeln.mockClear()
+    fake.channel().ready({ kind: 'pty', lost: true })
+    // 擦屏会把用户之前的输出抹掉，而 lost 只表示「这是一个新 shell」
+    expect(mockTerminal.write).not.toHaveBeenCalledWith(expect.stringContaining('\x1b[3J'))
+    expect(mockTerminal.writeln).toHaveBeenCalledWith(expect.stringContaining('无法接回'))
+  })
+
+  it('onOpen 第二次既未 reattached 也未 lost：说明会话已结束，这是新 shell', () => {
+    withSetup(() => useTerminal(document.createElement('div'), node))
+    const chan = fake.channel()
+    chan.ready({ kind: 'pty' })
+    mockTerminal.writeln.mockClear()
+    chan.ready({ kind: 'pty', chan: 2 })
+    expect(mockTerminal.writeln).toHaveBeenCalledWith(expect.stringContaining('之前的会话已结束'))
+  })
+
   // 认证失败/目标不可达：终端里那行红字容易被忽略，首次打开失败额外弹通知
   it('onNotify error: 未打开成功时红字 + 通知，已打开后只写终端', () => {
     withSetup(() => useTerminal(document.createElement('div'), node))

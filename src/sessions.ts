@@ -37,6 +37,8 @@ export class TerminalSession {
   /** 闸门：响应写出之前不转发实时输出，否则前端会先收到一堆还不认识 chan 的字节。 */
   private held = true;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 挂起时刻：未挂起为 null。alarm 回收时据此判断是否超期（定时器被平台节流时的兜底）。 */
+  private detachedAt: number | null = null;
   private ended = false;
   private disposed = false;
   /** SSH 层的本地通道号：resize / close 要用。 */
@@ -86,6 +88,7 @@ export class TerminalSession {
   /** attach 挂上一个新通道并进入挂起状态（响应写出后必须紧跟 release）。 */
   attach(sink: TerminalSink): void {
     this.clearIdle();
+    this.detachedAt = null;
     this.sink = sink;
     this.held = true;
   }
@@ -112,7 +115,19 @@ export class TerminalSession {
     this.sink = null;
     this.held = true;
     if (this.ended || this.disposed) return;
+    this.detachedAt = Date.now();
     this.idleTimer = setTimeout(() => this.dispose('空闲超时'), TerminalSession.IDLE_TTL_MS);
+  }
+
+  /**
+   * isExpired 报告这条会话是否已挂起超时。
+   *
+   * 正常路径靠 detach 里的 setTimeout；但 DO 被平台节流、实例被驱逐时定时器不一定按点触发，
+   * 而 storage 里的会话凭据仍在。alarm 唤醒后需要用它判断「这个 shell 该不该回收」，
+   * 否则一条已超期的会话会一直留在表里，占着通道额度。
+   */
+  isExpired(now = Date.now()): boolean {
+    return this.detachedAt !== null && now - this.detachedAt >= TerminalSession.IDLE_TTL_MS;
   }
 
   /** dispose 关掉 SSH 连接并把自己摘除（幂等）。 */
@@ -120,6 +135,7 @@ export class TerminalSession {
     if (this.disposed) return;
     this.disposed = true;
     this.sink = null;
+    this.detachedAt = null;
     this.clearIdle();
     try { this.conn.close(); } catch { /* 已关闭 */ }
     this.onGone(this);

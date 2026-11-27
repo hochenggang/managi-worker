@@ -140,9 +140,37 @@
         "connected": "Connected",
         "reconnecting": "Reconnecting soon",
         "error": "An error occurred",
+        "loadFailed": "Failed to read the directory",
+        "retry": "Retry",
+        "copied": "Path copied",
+        "copyFailed": "Copy failed; copy the path manually",
+        "notReady": "The directory is still loading; try again in a moment",
+        "menu": {
+            "refresh": "Refresh",
+            "newFolder": "New folder",
+            "upload": "Upload file",
+            "open": "Open",
+            "download": "Download",
+            "copyPath": "Copy path",
+            "delete": "Delete"
+        },
         "downloaded": "Download completed",
         "uploaded": "Upload completed",
         "uploadFailed": "Some files failed to upload",
+        "transfer": {
+            "title": "Uploads",
+            "queued": "Queued",
+            "failedCount": "{n} failed",
+            "retry": "Retry failed",
+            "clear": "Close upload panel"
+        },
+        "drop": {
+            "title": "Drop to upload",
+            "hint": "Upload to {path} — files and folders are supported",
+            "empty": "No files to upload",
+            "skipped": "{n} entries skipped",
+            "truncated": "Too many files; only the first batch was collected"
+        },
         "deleteConfire": "Are you sure you want to delete this?",
         "ok": "Confirm",
         "cancle": "Cancel",

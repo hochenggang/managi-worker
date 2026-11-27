@@ -293,6 +293,10 @@ export class SFTPHandler implements ChannelHandler {
   private upload: UploadState | null = null;
   private released = 0;
   private downloading = false;
+  /** 本通道已经扫过陈旧残片的目录：拖入 100 个文件时不能枚举 100 次同一个目录。 */
+  private readonly cleanedDirs = new Set<string>();
+  /** 本通道已经确认存在的目标目录：拖入 100 个文件不该做 100 次 mkdir。 */
+  private readonly ensuredDirs = new Set<string>();
 
   constructor(
     private readonly conn: SSHConnection,
@@ -557,8 +561,22 @@ export class SFTPHandler implements ChannelHandler {
     const finalPath = joinPath(dir, filename);
     const partPath = partFilePath(finalPath, size, mtime);
 
-    await this.mkdir(dir).catch(() => undefined);
-    await this.cleanStaleParts(client, dir, filename, partPath);
+    if (!this.ensuredDirs.has(dir)) {
+      try {
+        await this.mkdir(dir);
+        this.ensuredDirs.add(dir);
+      } catch {
+        // 建目录失败不在这里判死：随后 openFile 会给出更具体的权限/路径错误。
+        // 也刻意不缓存失败，下一次上传还有机会重试。
+      }
+    }
+    // 残片清理要完整枚举目录：一万条的目标目录下，拖入 100 个文件就是 100 次枚举。
+    // 同一通道、同一目录只扫一次；残留的旧残片不参与续传判定（身份写在文件名里），
+    // 留到下一次新通道首传该目录时再清，正确性不受影响。
+    if (!this.cleanedDirs.has(dir)) {
+      await this.cleanStaleParts(client, dir, filename, partPath);
+      this.cleanedDirs.add(dir);
+    }
 
     let offset = 0;
     const existing = await client.stat(partPath).catch(() => null);

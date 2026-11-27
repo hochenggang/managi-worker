@@ -61,6 +61,7 @@ function makeHub(maxChannels = 16): FakeHub {
         close: () => {
           if (!closed.includes(id)) closed.push(id)
         },
+        retry: () => {},
       }
     },
     dispose: () => {},

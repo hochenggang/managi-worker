@@ -37,15 +37,59 @@ interface Harness {
   /** acceptWebSocket 收到的那些「服务端那半」。 */
   accepted: FakeWebSocket[];
   state: DurableObjectState;
+  storage: FakeStorage;
   /** 连接建立时服务端主动报的身份帧（随后清空发件箱，让用例从「干净的一页」开始）。 */
   hello: Record<string, unknown> | null;
 }
 
+/** FakeStorage 只实现 DO 用到的那几个成员：get/put/delete/list + alarm。
+ *  行为按 Cloudflare 的语义来：list 支持 prefix，alarm 只有一个（后写覆盖）。 */
+class FakeStorage {
+  readonly values = new Map<string, unknown>();
+  alarm: number | null = null;
+
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.values.get(key) as T | undefined;
+  }
+
+  async put(key: string, value: unknown): Promise<void> {
+    this.values.set(key, value);
+  }
+
+  async delete(key: string): Promise<boolean> {
+    return this.values.delete(key);
+  }
+
+  async list<T>(options: { prefix?: string } = {}): Promise<Map<string, T>> {
+    const result = new Map<string, T>();
+    for (const [key, value] of this.values) {
+      if (options.prefix && !key.startsWith(options.prefix)) continue;
+      result.set(key, value as T);
+    }
+    return result;
+  }
+
+  async getAlarm(): Promise<number | null> {
+    return this.alarm;
+  }
+
+  async setAlarm(time: number | Date): Promise<void> {
+    this.alarm = typeof time === 'number' ? time : time.getTime();
+  }
+
+  async deleteAlarm(): Promise<void> {
+    this.alarm = null;
+  }
+}
+
 function makeDO(stale: FakeWebSocket[] = [], options: { connect?: boolean } = {}): Harness {
   const accepted: FakeWebSocket[] = [];
+  const storage = new FakeStorage();
   const state = {
+    storage,
     getWebSockets: () => stale,
     acceptWebSocket: (ws: FakeWebSocket) => { accepted.push(ws); },
+    waitUntil: (promise: Promise<unknown>) => { void promise.catch(() => undefined); },
   } as unknown as DurableObjectState;
   const session = new ManagiSessionDO(state, {} as Env);
   let hello: Record<string, unknown> | null = null;
@@ -59,7 +103,7 @@ function makeDO(stale: FakeWebSocket[] = [], options: { connect?: boolean } = {}
     // hello 是连接建立时的固定开销，清掉它，断言才不必为它让位。
     accepted[0].sent.length = 0;
   }
-  return { session, accepted, state, hello };
+  return { session, accepted, state, storage, hello };
 }
 
 /** wsRequest 造一个只被 DO 读 url 与 Upgrade 头的请求（Node 的 Headers 会拒绝 Upgrade 这类受限头）。 */
@@ -356,25 +400,25 @@ describe('open', () => {
     expect(chans).toEqual([1, 2]);
   });
 
-  it('单条连接最多 16 路通道，超出直接拒绝（不设限等于让一个客户端吃光连接额度）', async () => {
+  it('单条连接最多 6 路通道（与平台「每个请求 6 条出站连接」同口径）', async () => {
     const { session } = makeDO();
     mocks.dialNode.mockImplementation(async () => new FakeConnection());
-    for (let seq = 1; seq <= 16; seq++) await open(session, 'pty', seq);
-    expect(mocks.dialNode).toHaveBeenCalledTimes(16);
+    for (let seq = 1; seq <= 6; seq++) await open(session, 'pty', seq);
+    expect(mocks.dialNode).toHaveBeenCalledTimes(6);
 
-    await session.webSocketMessage(ws, text({ type: 'open', data: { kind: 'pty', node: NODE }, seq: 17 }));
+    await session.webSocketMessage(ws, text({ type: 'open', data: { kind: 'pty', node: NODE }, seq: 7 }));
     expect(lastEnvelope()).toEqual({
       type: 'error',
-      data: { message: '通道数已达上限（16 个），请先关闭一个标签' },
-      seq: 17,
+      data: { message: '通道数已达上限（6 个），请先关闭一个标签' },
+      seq: 7,
     });
     // 被拒的这次不该去连机器
-    expect(mocks.dialNode).toHaveBeenCalledTimes(16);
+    expect(mocks.dialNode).toHaveBeenCalledTimes(6);
 
     // 关掉一个就腾出位置：上限不是「一次性额度」
-    await session.webSocketMessage(ws, text({ type: 'close', data: { chan: 1 }, seq: 18 }));
-    await open(session, 'pty', 19);
-    expect(mocks.dialNode).toHaveBeenCalledTimes(17);
+    await session.webSocketMessage(ws, text({ type: 'close', data: { chan: 1 }, seq: 8 }));
+    await open(session, 'pty', 9);
+    expect(mocks.dialNode).toHaveBeenCalledTimes(7);
   });
 
   it('失败的 open 不占用通道名额（否则连点几次就把自己锁死）', async () => {
@@ -887,7 +931,7 @@ describe('hello', () => {
         protocol: 2,
         backend: 'worker',
         limits: {
-          max_channels: 16,
+          max_channels: 6,
           max_file_bytes: 10485760,
           max_list_entries: 10000,
           max_remove_depth: 64,
@@ -995,5 +1039,64 @@ describe('pty 会话保活', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('实例重启后同一 session_id 接不回来：open 带 lost，不假装重连成功', async () => {
+    const { session, storage } = makeDO();
+    // 模拟上一条实例留下的凭据：内存表已空，storage 还记着这台机器上曾有会话。
+    await storage.put('pty:tab-1', {
+      key: '1.2.3.4:22:root', updated_at: Date.now(), expires_at: Date.now() + 60_000,
+    });
+
+    await open(session, 'pty', 1, { session_id: 'tab-1' });
+
+    expect(lastEnvelope()).toMatchObject({
+      type: 'open',
+      data: { kind: 'pty', chan: 1, lost: true },
+    });
+    // 新 shell 同时写好新凭据：下一次实例重启还能如实说「丢了」。
+    expect(storage.values.get('pty:tab-1')).toMatchObject({ key: '1.2.3.4:22:root' });
+  });
+
+  it('首次打开不带 lost；同一实例内重连走 reattached，两种语义不混', async () => {
+    const { session } = makeDO();
+    await open(session, 'pty', 1, { session_id: 'tab-1' });
+    expect(lastEnvelope()).toMatchObject({ type: 'open', data: { kind: 'pty', chan: 1 } });
+    expect((lastEnvelope().data as { lost?: boolean }).lost).toBeUndefined();
+
+    await session.webSocketClose(ws);
+    await reconnect(session);
+    await open(session, 'pty', 2, { session_id: 'tab-1' });
+    expect(lastEnvelope()).toMatchObject({ data: { reattached: true } });
+    expect((lastEnvelope().data as { lost?: boolean }).lost).toBeUndefined();
+  });
+
+  it('session_id 与 storage 里的旧凭据不属于同一节点 → 同样拒绝', async () => {
+    const { session, storage } = makeDO();
+    await storage.put('pty:tab-1', {
+      key: 'other.example:22:root', updated_at: Date.now(), expires_at: Date.now() + 60_000,
+    });
+    await open(session, 'pty', 1, { session_id: 'tab-1' });
+    expect(lastEnvelope()).toEqual({
+      type: 'error',
+      data: { chan: 1, message: 'session_id 已属于另一节点，会话不能跨节点复用；请新开一个标签' },
+      seq: 1,
+    });
+  });
+
+  it('alarm 清理过期凭据、给活会话续期并安排下一次保活', async () => {
+    const { session, storage } = makeDO();
+    await open(session, 'pty', 1, { session_id: 'tab-1' });
+
+    await storage.put('pty:stale', { key: 'x:22:root', updated_at: 0, expires_at: Date.now() - 1 });
+    // 打开时已经排过一次 5 分钟唤醒
+    expect(storage.alarm).not.toBeNull();
+
+    await session.alarm();
+
+    expect(storage.values.has('pty:stale')).toBe(false);
+    const alive = storage.values.get('pty:tab-1') as { expires_at: number } | undefined;
+    expect(alive?.expires_at).toBeGreaterThan(Date.now());
+    expect(storage.alarm).toBeGreaterThan(Date.now() + 4 * 60_000);
   });
 });

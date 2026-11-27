@@ -143,6 +143,23 @@ describe('TerminalSession', () => {
     vi.advanceTimersByTime(TerminalSession.IDLE_TTL_MS * 2);
     expect(conn.closeCount).toBe(0);
   });
+
+  it('isExpired 只在挂起超时后为真，attach 立即复位（alarm 兜底回收依据）', () => {
+    vi.useFakeTimers();
+    const { session } = make();
+    session.attach(sink().sink);
+    session.release();
+    expect(session.isExpired()).toBe(false); // 还连着，不该被 alarm 收走
+
+    session.detach();
+    const detachedAt = Date.now();
+    // 显式传入时间点，不推进定时器：验证的是判断本身，不是 setTimeout
+    expect(session.isExpired(detachedAt + TerminalSession.IDLE_TTL_MS - 1)).toBe(false);
+    expect(session.isExpired(detachedAt + TerminalSession.IDLE_TTL_MS)).toBe(true);
+
+    session.attach(sink(2).sink);
+    expect(session.isExpired(detachedAt + TerminalSession.IDLE_TTL_MS * 2)).toBe(false);
+  });
 });
 
 describe('nodeKeyOf', () => {

@@ -1,5 +1,7 @@
 <template>
-  <div class="file-manager" :class="{ progress: isUploading || isDownloading }">
+  <div class="file-manager" :class="{ progress: isUploading || isDownloading, dragging: dragOver }"
+    @dragenter="onDragEnter" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop"
+    @contextmenu="onContextMenu">
       <div class="toolbar">
         <div class="path-navigator" @click="enterPathEditMode">
           <input v-if="pathEditing" ref="pathInputEl" v-model="pathInputValue" class="path-input" type="text"
@@ -10,17 +12,19 @@
           </span>
         </div>
         <div class="actions">
-          <button class="small-button" @click="refresh" :title="t('finder.actions.reflush')">
+          <button class="small-button" @click="refresh" :disabled="loading"
+            :title="t('finder.actions.reflush')">
             <svg viewBox="0 0 24 24" width="16" height="16">
               <path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" />
             </svg>
           </button>
-          <button class="small-button" @click="createFolder" :title="t('finder.actions.newDir')">
+          <button class="small-button" @click="createFolder" :disabled="!directoryReady"
+            :title="t('finder.actions.newDir')">
             <svg viewBox="0 0 24 24" width="16" height="16">
               <path d="M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z" />
             </svg>
           </button>
-          <button class="small-button" @click="uploadFile" :disabled="isUploading"
+          <button class="small-button" @click="uploadFile" :disabled="isUploading || !directoryReady"
             :class="{ uploading: isUploading }" :title="t('finder.actions.upload')">
             <svg v-if="!isUploading" viewBox="0 0 24 24" width="16" height="16">
               <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
@@ -28,19 +32,56 @@
             <CirclePercent v-else :percent="uploadProgress" />
           </button>
           <button class="small-button" @click="downloadSelected"
-            :disabled="!selectedFile || selectedFile.is_dir || isDownloading"
+            :disabled="!selectedFile || selectedFile.is_dir || isDownloading || isUploading || !directoryReady"
             :title="t('finder.actions.download')">
             <svg v-if="!isDownloading" viewBox="0 0 24 24" width="16" height="16">
               <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z" />
             </svg>
             <CirclePercent v-else :percent="downloadProgress" />
           </button>
-          <button class="small-button" @click="deleteSelected" :disabled="!selectedFile"
+          <button class="small-button" @click="deleteSelected"
+            :disabled="!selectedFile || isUploading || isDownloading"
             :title="t('finder.actions.delete')">
             <svg viewBox="0 0 24 24" width="16" height="16">
               <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z" />
             </svg>
           </button>
+        </div>
+      </div>
+
+      <!-- 传输队列：只列「在跑的 + 失败的」，全部成功后自动收起，结果由通知交代 -->
+      <div v-if="transferTotal > 0 && (transferBusy || transferFailed > 0)" class="transfer-panel">
+        <div class="transfer-head">
+          <span class="transfer-title">
+            {{ t('finder.transfer.title') }}
+            <b>{{ transferDone }}/{{ transferTotal }}</b>
+            <span v-if="transferFailed" class="transfer-failed-count">
+              {{ t('finder.transfer.failedCount', { n: transferFailed }) }}
+            </span>
+          </span>
+          <div class="transfer-actions">
+            <span v-if="transferActive" class="transfer-active" :title="transferActive">{{ transferActive }}</span>
+            <button v-if="transferFailed > 0 && !transferBusy" class="small-button" @click="retryTransfers">
+              {{ t('finder.transfer.retry') }}
+            </button>
+            <button class="small-button" :disabled="transferBusy" @click="clearTransfers"
+              :title="t('finder.transfer.clear')">×</button>
+          </div>
+        </div>
+        <div v-if="transferRows.length" class="transfer-rows">
+          <div v-for="row in transferRows" :key="row.id" class="transfer-row" :class="row.status">
+            <div class="transfer-line">
+              <span class="transfer-name" :title="row.name">{{ row.name }}</span>
+              <span class="transfer-state">
+                <template v-if="row.status === 'uploading'">{{ row.progress }}%</template>
+                <template v-else-if="row.status === 'failed'">{{ row.error }}</template>
+                <template v-else>{{ t('finder.transfer.queued') }}</template>
+              </span>
+            </div>
+            <div v-if="row.status === 'uploading'" class="transfer-bar">
+              <i :style="{ width: `${row.progress}%` }"></i>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -53,8 +94,21 @@
 
         <!-- 不加 out-in 淡入淡出：隐藏标签页里 CSS transition 不推进、transitionend 永不到来，
              列表会卡在「空文件夹」的 leave 状态而整块不渲染。目录列表的正确性优先于这一下淡入。 -->
-        <div v-if="loading" key="loading" class="loading">
-          {{ t('finder.loading') }}
+        <!-- 首屏与后续加载分开：没读到目录之前不能显示「空文件夹」，那是错误信息 -->
+        <div v-if="initialLoading" class="loading" role="status" aria-live="polite">
+          <span class="loading-spinner" aria-hidden="true"></span>
+          <span>{{ t('finder.connecting') }}</span>
+        </div>
+
+        <div v-else-if="initialError" class="load-error" role="alert">
+          <div class="load-error-title">{{ t('finder.loadFailed') }}</div>
+          <div class="load-error-detail">{{ initialError }}</div>
+          <button class="small-button" @click="retry" :disabled="loading">{{ t('finder.retry') }}</button>
+        </div>
+
+        <div v-else-if="loading" class="loading" role="status" aria-live="polite">
+          <span class="loading-spinner" aria-hidden="true"></span>
+          <span>{{ t('finder.loading') }}</span>
         </div>
 
         <div v-else-if="files.length === 0" key="empty" class="empty-folder">
@@ -77,7 +131,8 @@
             'selected': selectedFile && selectedFile.filename === file.filename,
             'directory': file.is_dir
           }" :style="{ '--file-index': index }" @click.stop="selectFile(file)"
-            @dblclick.stop="handleFileDoubleClick(file)">
+            @dblclick.stop="handleFileDoubleClick(file)"
+            @contextmenu.stop="openFileMenu($event, file)">
             <div class="file-icon">
               <svg viewBox="0 0 24 24" width="24" height="24">
                 <path v-if="file.is_dir"
@@ -90,6 +145,17 @@
             <div class="file-size">{{ formatFileSize(file.size) }}</div>
             <div class="file-modified">{{ formatDate(file.mtime) }}</div>
           </div>
+        </div>
+      </div>
+
+      <!-- 拖入的落点提示：只盖在文件区上，工具栏与对话框仍然可见 -->
+      <div v-if="dragOver" class="drop-overlay" role="presentation">
+        <div class="drop-card">
+          <svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true">
+            <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
+          </svg>
+          <div class="drop-title">{{ t('finder.drop.title') }}</div>
+          <div class="drop-hint">{{ t('finder.drop.hint', { path: currentPath }) }}</div>
         </div>
       </div>
 
@@ -126,18 +192,24 @@
       </div>
       </Transition>
 
+      <ContextMenu v-model:visible="contextMenu.visible" :x="contextMenu.x" :y="contextMenu.y"
+        :items="contextMenu.items" />
+
       <input type="file" ref="fileInput" style="display: none" @change="handleFileUpload" multiple />
     </div>
 </template>
 
 <script setup lang="ts">
 // SFTP 文件管理器：基于 useSFTP composable（共享 /ws 上的一路 SFTP 通道）。
-import { ref, computed, nextTick, onBeforeUnmount } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import CirclePercent from '@/components/CirclePercent.vue'
+import ContextMenu from '@/components/ContextMenu.vue'
 import { useSFTP } from '@/composables/useSFTP'
 import { useConfirm } from '@/composables/useConfirm'
-import { handleError, handleMsg, toErrorMessage } from '@/helper'
+import { collectDroppedFiles, type DropSource } from '@/composables/dropEntries'
+import { useUploadQueue, type UploadBatchResult } from '@/composables/useUploadQueue'
+import { handleError, handleMsg } from '@/helper'
 import type { ApiNode } from '@/protocol/types'
 import type { SFTPFile } from '@/protocol/sftp'
 import type { ConnectionStatus } from '@/composables/useWSHub'
@@ -146,16 +218,55 @@ const props = defineProps<{ node: ApiNode }>()
 const { t } = useI18n()
 
 const {
-  currentPath, files, loading, uploadProgress, downloadProgress,
-  status, list, upload, download, mkdir, del, close,
+  currentPath, files, loading, loaded, loadError, uploadProgress, downloadProgress,
+  status, list, upload, download, mkdir, del, retry, close,
 } = useSFTP(props.node)
 
 const selectedFile = ref<SFTPFile | null>(null)
 const showCreateFolderDialog = ref(false)
 const newFolderName = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
-const isUploading = ref(false)
 const isDownloading = ref(false)
+
+// 拖入内容统一走上传队列：与「选择文件」共用同一条串行流水线、
+// 同一套失败隔离与 .part 续传，不再维护两份上传代码。
+const {
+  rows: transferRows, busy: transferBusy, activeName: transferActive,
+  doneCount: transferDone, failedCount: transferFailed, totalCount: transferTotal,
+  accept: acceptUploads, retryFailed: retryFailedUploads, clear: clearTransfers, dispose: disposeUploads,
+} = useUploadQueue({ upload, mkdir, progress: uploadProgress })
+
+// 拖拽悬停状态：dragenter/dragleave 会随子元素反复触发，用计数器才不闪。
+const dragOver = ref(false)
+// 收集目录条目期间也算「忙」：用户看到的是同一条上传进度，不该再点一次上传。
+const collecting = ref(false)
+const isUploading = computed(() => transferBusy.value || collecting.value)
+let dragDepth = 0
+
+// 首屏是否还在读目录：loaded=false 之前的空列表不能当成「空文件夹」。
+// 没读到且没有错误原因时一律视为加载中，避免任何中间态闪出空目录。
+const initialError = computed(() => (!loaded.value ? loadError.value : null))
+const initialLoading = computed(() => !loaded.value && !loadError.value)
+// 目录还没读出来时 currentPath 只是占位的 '/'：此刻上传/建目录会落到错误的位置。
+const directoryReady = computed(() => loaded.value && !loading.value)
+
+interface FinderMenuItem {
+  label: string
+  action?: () => void
+  danger?: boolean
+  disabled?: boolean
+}
+
+// 右键菜单用 fixed 坐标：文件列表滚动、页面缩放都不会把菜单带跑。
+const contextMenu = ref<{ visible: boolean; x: number; y: number; items: FinderMenuItem[] }>({
+  visible: false, x: 0, y: 0, items: [],
+})
+
+// 切目录后旧选中项已经不存在了：不清掉的话，工具栏的「下载/删除」会对旧路径下手。
+watch(currentPath, () => {
+  selectedFile.value = null
+  contextMenu.value.visible = false
+})
 
 // 路径编辑模式：点击 path-navigator 缝隙时切换为 input，回车提交、Esc/blur 取消
 const pathEditing = ref(false)
@@ -221,6 +332,11 @@ const getFullPath = (filename: string): string => {
 }
 
 const refresh = async () => {
+  // 还没成功读到目录时 currentPath 只是占位的 '/'：刷新要走首屏重试，回到服务端 home
+  if (!loaded.value) {
+    retry()
+    return
+  }
   try {
     await list(normalizePath(currentPath.value))
   } catch (e) {
@@ -241,10 +357,13 @@ const navigateTo = (index: number) => {
   list(newPath).catch((e) => handleError(String(e)))
 }
 
+const openDirectory = (file: SFTPFile, fullPath = getFullPath(file.filename)): void => {
+  if (!file.is_dir) return
+  list(fullPath).catch((e) => handleError(String(e)))
+}
+
 const handleFileDoubleClick = (file: SFTPFile) => {
-  if (file.is_dir) {
-    list(getFullPath(file.filename)).catch((e) => handleError(String(e)))
-  }
+  openDirectory(file)
 }
 
 const selectFile = (file: SFTPFile) => {
@@ -255,7 +374,100 @@ const clearSelection = () => {
   selectedFile.value = null
 }
 
+// ===== 右键菜单 =====
+
+/** closeContextMenu 收菜单；菜单开着时页面滚动/窗口缩放/按 Esc 都要能收。 */
+const closeContextMenu = (): void => {
+  contextMenu.value.visible = false
+}
+
+/** onContextMenu 只在文件管理器里接管右键：输入框保留原生菜单（否则没法右键粘贴）。 */
+const onContextMenu = (event: MouseEvent): void => {
+  const target = event.target
+  if (target instanceof HTMLElement && target.closest('input, textarea, [contenteditable="true"]')) return
+  event.preventDefault()
+  openRootMenu(event)
+}
+
+/** openRootMenu 空白处的菜单：刷新、新建文件夹、上传。 */
+const openRootMenu = (event: MouseEvent): void => {
+  // 右键空白处等同于点空白：先清掉上一行的选中，避免工具栏继续对旧文件操作
+  clearSelection()
+  contextMenu.value = {
+    visible: true,
+    x: event.clientX,
+    y: event.clientY,
+    items: [
+      { label: t('finder.menu.refresh'), action: () => { void refresh() }, disabled: loading.value },
+      { label: t('finder.menu.newFolder'), action: createFolder, disabled: !directoryReady.value || isUploading.value },
+      { label: t('finder.menu.upload'), action: uploadFile, disabled: isUploading.value || !directoryReady.value },
+    ],
+  }
+}
+
+/** openFileMenu 文件/文件夹菜单：按 is_dir 给不同动作，传输中禁用会争抢字节流的操作。 */
+const openFileMenu = (event: MouseEvent, file: SFTPFile): void => {
+  event.preventDefault()
+  selectFile(file)
+  const busy = isUploading.value || isDownloading.value
+  // 右键那一刻就把完整路径定死：菜单开着时目录若被重连/刷新换掉，动作也不能打偏。
+  const fullPath = getFullPath(file.filename)
+  const items: FinderMenuItem[] = []
+  if (file.is_dir) {
+    items.push({ label: t('finder.menu.open'), action: () => openDirectory(file, fullPath) })
+  } else {
+    items.push({
+      label: t('finder.menu.download'),
+      action: () => { void downloadFile(file, fullPath) },
+      disabled: busy,
+    })
+  }
+  items.push({ label: t('finder.menu.copyPath'), action: () => { void copyPath(fullPath) } })
+  items.push({
+    label: t('finder.menu.delete'),
+    action: () => { void deleteFile(file, fullPath) },
+    danger: true,
+    // 上传/下载在途时删同一个目录里的东西风险太高：先让传输落定
+    disabled: busy,
+  })
+  contextMenu.value = { visible: true, x: event.clientX, y: event.clientY, items }
+}
+
+/** copyPath 优先用异步剪贴板；HTTP 非安全上下文没有 navigator.clipboard，退回 execCommand。 */
+const copyPath = async (path: string): Promise<void> => {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(path)
+      handleMsg(t('finder.copied'))
+      return
+    }
+  } catch {
+    // 权限被拒/非安全上下文：继续走兜底，不在这里报错
+  }
+  if (legacyCopy(path)) handleMsg(t('finder.copied'))
+  else handleError(t('finder.copyFailed'))
+}
+
+/** legacyCopy 是剪贴板不可用时的兜底：临时 textarea + execCommand。 */
+function legacyCopy(text: string): boolean {
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const ok = typeof document.execCommand === 'function' && document.execCommand('copy')
+    area.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
 const createFolder = () => {
+  if (!directoryReady.value) return
   showCreateFolderDialog.value = true
   newFolderName.value = ''
 }
@@ -272,44 +484,141 @@ const confirmCreateFolder = async () => {
   }
 }
 
-const uploadFile = () => {
+const uploadFile = (): void => {
+  if (isUploading.value || !directoryReady.value) return
   fileInput.value?.click()
 }
 
-const handleFileUpload = async (event: Event) => {
-  const input = event.target as HTMLInputElement
-  if (!input.files || input.files.length === 0) return
-  isUploading.value = true
-  // 隔离单文件错误，失败项记录后继续上传剩余文件
-  const failedFiles: string[] = []
-  try {
-    for (const file of Array.from(input.files)) {
-      try {
-        await upload(currentPath.value, file)
-      } catch (err) {
-        // 带上失败原因：只报文件名时，磁盘满/权限不足/连接断看起来一模一样
-        failedFiles.push(`${file.name}: ${toErrorMessage(err)}`)
-      }
-    }
-    if (failedFiles.length > 0) {
-      handleError(`${t('finder.uploadFailed')}: ${failedFiles.join(', ')}`)
-    } else {
-      handleMsg(t('finder.uploaded'))
-    }
-    await refresh()
-  } finally {
-    isUploading.value = false
+/** reportUpload 把一批上传的结果说清楚：失败数必须带上，否则用户不知道漏了哪几个。 */
+const reportUpload = (result: UploadBatchResult): void => {
+  if (result.total === 0) return
+  if (result.failed > 0) {
+    handleError(`${t('finder.uploadFailed')}：${result.failed}/${result.total}`)
+    return
   }
-  input.value = ''
+  handleMsg(t('finder.uploaded'))
 }
 
-const downloadSelected = async () => {
-  if (!selectedFile.value || selectedFile.value.is_dir) return
+/** retryTransfers 重试失败项：权限改好了、磁盘腾出来了，不必重新拖一遍。 */
+const retryTransfers = async (): Promise<void> => {
+  try {
+    const summary = await retryFailedUploads()
+    await refresh()
+    reportUpload(summary)
+  } catch (e) {
+    handleError(String(e))
+  }
+}
+
+const handleFileUpload = async (event: Event): Promise<void> => {
+  const input = event.target as HTMLInputElement
+  const selected = Array.from(input.files ?? [])
+  // 先清空：同一批文件再次选择时也要能触发 change
+  input.value = ''
+  if (selected.length === 0) return
+  if (!directoryReady.value) {
+    handleError(t('finder.notReady'))
+    return
+  }
+  collecting.value = true
+  try {
+    const result = await acceptUploads(
+      selected.map((file) => ({ file, relativePath: file.name })),
+      normalizePath(currentPath.value),
+    )
+    await refresh()
+    reportUpload(result)
+  } catch (e) {
+    handleError(String(e))
+  } finally {
+    collecting.value = false
+  }
+}
+
+/** hasFileDrag 只接管「拖文件」，不接管拖动选中的文本。 */
+const hasFileDrag = (event: DragEvent): boolean => {
+  const types = event.dataTransfer?.types
+  return !!types && Array.from(types).includes('Files')
+}
+
+const onDragEnter = (event: DragEvent): void => {
+  if (!hasFileDrag(event) || !directoryReady.value) return
+  event.preventDefault()
+  dragDepth += 1
+  dragOver.value = true
+}
+
+const onDragOver = (event: DragEvent): void => {
+  if (!hasFileDrag(event) || !directoryReady.value) return
+  // dragover 必须 preventDefault，否则浏览器不把这里当成合法落点，drop 永远不来
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+}
+
+const onDragLeave = (event: DragEvent): void => {
+  if (!hasFileDrag(event)) return
+  // relatedTarget=null 表示指针已经离开窗口（拖到标题栏或别的应用）：
+  // 这时要直接收起，不能再等下一次成对的 dragenter 来抵消。
+  if (event.relatedTarget === null) {
+    dragDepth = 0
+    dragOver.value = false
+    return
+  }
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) dragOver.value = false
+}
+
+const onDrop = async (event: DragEvent): Promise<void> => {
+  event.preventDefault()
+  dragDepth = 0
+  dragOver.value = false
+  const source = event.dataTransfer
+  if (!source || !directoryReady.value) {
+    if (source && !directoryReady.value) handleError(t('finder.notReady'))
+    return
+  }
+  collecting.value = true
+  // 落点是「松手那一刻」的目录：收集目录条目可能很慢，期间用户切了目录也不能改落点。
+  const targetPath = normalizePath(currentPath.value)
+  try {
+    // 传 DataTransfer 而不是先做异步预处理：collectDroppedFiles 在第一个 await 之前
+    // 就把 entry 全部取出来，事件返回后条目列表被清空也不会丢内容。
+    const result = await collectDroppedFiles(source)
+    if (result.truncated) handleError(t('finder.drop.truncated'))
+    else if (result.skipped > 0) handleError(t('finder.drop.skipped', { n: result.skipped }))
+    if (result.files.length === 0) {
+      if (!result.truncated && result.skipped === 0) handleError(t('finder.drop.empty'))
+      return
+    }
+    const summary = await acceptUploads(result.files, targetPath)
+    await refresh()
+    reportUpload(summary)
+  } catch (e) {
+    handleError(String(e))
+  } finally {
+    collecting.value = false
+  }
+}
+
+/** blockWindowFileDrop 拦住落在页面其他区域的拖放：
+ *  否则浏览器会切走当前页面、直接打开那个本地文件，把工作台整个顶掉。 */
+const blockWindowFileDrop = (event: DragEvent): void => {
+  if (hasFileDrag(event)) event.preventDefault()
+}
+
+/** 页面滚动、窗口缩放、Esc 由 ContextMenu 统一收起，这里不再重复挂全局监听。 */
+onMounted(() => {
+  window.addEventListener('dragover', blockWindowFileDrop)
+  window.addEventListener('drop', blockWindowFileDrop)
+})
+
+/** downloadFile 下载单个文件：文件管理只有一条字节流，在途时直接拒绝第二次下载。 */
+const downloadFile = async (file: SFTPFile, fullPath = getFullPath(file.filename)): Promise<void> => {
+  if (file.is_dir || isDownloading.value) return
   isDownloading.value = true
-  const path = getFullPath(selectedFile.value.filename)
   try {
     // 把列表里已知的大小带上：超上限时直接说清楚，不必白开一次连接
-    await download(path, selectedFile.value.size)
+    await download(fullPath, file.size)
     handleMsg(t('finder.downloaded'))
   } catch (e) {
     handleError(String(e))
@@ -318,21 +627,29 @@ const downloadSelected = async () => {
   }
 }
 
+const downloadSelected = (): void => {
+  if (!selectedFile.value) return
+  void downloadFile(selectedFile.value)
+}
+
 const { confirm } = useConfirm()
 
-const deleteSelected = async () => {
-  if (!selectedFile.value) return
-  // 用 Modal 确认对话框替代原生 confirm()
-  if (await confirm(`${t("finder.deleteConfire")}\n${selectedFile.value.filename}`)) {
-    const path = getFullPath(selectedFile.value.filename)
+/** deleteFile 删除单个文件/目录；确认框带名字，删错了也看得见删的是谁。 */
+const deleteFile = async (file: SFTPFile, fullPath = getFullPath(file.filename)): Promise<void> => {
+  if (await confirm(`${t("finder.deleteConfire")}\n${file.filename}`)) {
     try {
-      await del(path)
-      selectedFile.value = null
+      await del(fullPath)
+      if (selectedFile.value?.filename === file.filename) selectedFile.value = null
       await refresh()
     } catch (e) {
       handleError(String(e))
     }
   }
+}
+
+const deleteSelected = (): void => {
+  if (!selectedFile.value) return
+  void deleteFile(selectedFile.value)
 }
 
 const formatFileSize = (bytes: number): string => {
@@ -355,6 +672,9 @@ const currentPathParts = computed(() => {
 
 // 首屏目录列表由 useSFTP 在通道就绪后自动发出（起始目录用服务端报出的 home）。
 onBeforeUnmount(() => {
+  window.removeEventListener('dragover', blockWindowFileDrop)
+  window.removeEventListener('drop', blockWindowFileDrop)
+  disposeUploads()
   close()
 })
 </script>
@@ -366,10 +686,156 @@ onBeforeUnmount(() => {
   height: 100%;
   background-color: var(--color-panel-bg);
   overflow: hidden;
+  /* 拖入遮罩与传输面板都以它为定位/裁剪边界 */
+  position: relative;
 }
 
 .progress {
   cursor: progress;
+}
+
+/* ===== 上传队列 ===== */
+
+.transfer-panel {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-panel-bg);
+  font-size: 0.75rem;
+}
+
+.transfer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.3rem 0.75rem;
+  color: var(--color-font-2);
+}
+
+.transfer-title b {
+  color: var(--color-font-1);
+  font-weight: 600;
+}
+
+.transfer-failed-count {
+  margin-left: 0.35rem;
+  color: var(--color-red);
+}
+
+.transfer-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.transfer-active {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-font-3);
+}
+
+.transfer-actions .small-button {
+  padding: 0 0.3rem;
+  line-height: 1;
+}
+
+.transfer-rows {
+  max-height: 7.5rem;
+  overflow-y: auto;
+  padding: 0 0.75rem 0.35rem;
+}
+
+.transfer-row {
+  padding: 0.2rem 0;
+}
+
+.transfer-row.failed .transfer-state {
+  color: var(--color-red);
+}
+
+.transfer-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.transfer-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-font-1);
+}
+
+.transfer-state {
+  flex-shrink: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-font-2);
+}
+
+.transfer-bar {
+  height: 2px;
+  margin-top: 0.15rem;
+  background-color: var(--color-border-subtle);
+}
+
+.transfer-bar i {
+  display: block;
+  height: 100%;
+  background-color: var(--color-accent);
+  transition: width 0.15s linear;
+}
+
+/* ===== 拖入落点 ===== */
+
+/* pointer-events:none 是必须的：遮罩只是视觉提示，事件必须继续落到下面的列表与根节点 */
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(0, 0, 0, 0.45);
+  border: 2px dashed var(--color-accent);
+  pointer-events: none;
+}
+
+.drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 1.5rem 2rem;
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  color: var(--color-font-1);
+  text-align: center;
+}
+
+.drop-card svg {
+  fill: var(--color-accent);
+}
+
+.drop-title {
+  font-weight: 600;
+}
+
+.drop-hint {
+  font-size: 0.75rem;
+  color: var(--color-font-2);
+  max-width: 26rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .toolbar {
@@ -554,6 +1020,52 @@ onBeforeUnmount(() => {
   justify-content: center;
   height: 20rem;
   color: var(--color-font-3);
+}
+
+.loading {
+  gap: 0.5rem;
+}
+
+/* 首屏/翻页都用这个转圈：静态文字看不出「还在动」，用户会以为卡死 */
+.loading-spinner {
+  width: 1rem;
+  height: 1rem;
+  border-radius: 50%;
+  border: 2px solid var(--color-border);
+  border-top-color: var(--color-accent);
+  animation: finder-spin 0.8s linear infinite;
+}
+
+@keyframes finder-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-spinner { animation-duration: 2s; }
+}
+
+.load-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  height: 20rem;
+  padding: 0 1.5rem;
+  color: var(--color-font-2);
+  text-align: center;
+}
+
+.load-error-title {
+  color: var(--color-error, #bf616a);
+  font-weight: 600;
+}
+
+.load-error-detail {
+  max-width: 40rem;
+  font-size: 0.8rem;
+  color: var(--color-font-3);
+  word-break: break-word;
 }
 
 .status-bar {

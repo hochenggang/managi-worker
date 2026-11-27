@@ -22,6 +22,8 @@ Go to `https://<your-worker>.workers.dev`. The browser asks for credentials — 
 
 Then add a host on the left (address, port, username, password or private key) and you have terminals and file management.
 
+Files and folders can be dragged straight into the current remote directory. Each item gets its own progress row; one failure doesn't stop the rest, and a dropped link is retried once from the remote `.part` offset.
+
 ## Now change that password
 
 `admin` / `admin` exists so the first deploy works. Everyone knows it, and it reaches your servers, so replace it.
@@ -57,6 +59,7 @@ Local defaults to the same `admin` / `admin`. To use something else, copy `.dev.
 ## What it won't do
 
 - **No private networks.** `10.x`, `192.168.x`, `127.0.0.1` and friends are rejected. That's the SSRF guard, not a bug. Expose the box publicly or tunnel out from it.
+- **Six tabs, maximum.** Terminal, file manager and batch command each hold one channel, and Cloudflare allows at most six simultaneous outbound connections per request. Closing a tab frees a slot.
 - **10MB per file.** Upload and download alike. Use `scp` / `rsync` in the terminal for anything bigger.
 - **Unencrypted OpenSSH keys only.** Run `ssh-keygen -p -m OPENSSH -f <keyfile>` to strip a passphrase first.
 - **Several tabs to one host each do their own handshake.** There's no connection pooling — in exchange, one stuck tab can't drag the others down.
@@ -76,6 +79,7 @@ Logs: Cloudflare dashboard → your Worker → **Logs**, or the `npm run dev` te
 ## More
 
 - **[design.md](design.md)** — how the protocol works, how sessions survive a reconnect, what changed in the SSH stack, where the security boundaries are. Written in Chinese.
+- **[docs/reliability-report.md](docs/reliability-report.md)** — reliability analysis, platform limits, what changed this round, and the next steps. Written in Chinese.
 - **[README.md](README.md)** — 中文.
 
 This is the Cloudflare Workers port of [managi-v3](https://github.com/hochenggang/managi-v3) (Go backend). The frontend is the same source on both; what was rewritten is the backend transport layer. The SSH stack started from [EdgeSSH](https://github.com/aozorae/EdgeSSH) — changes are logged in [`src/ssh/VENDOR.md`](src/ssh/VENDOR.md).

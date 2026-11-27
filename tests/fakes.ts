@@ -429,6 +429,8 @@ export class FakeSFTPClient {
   readonly openedFiles: Array<{ path: string; flags: number }> = [];
   readonly closedHandles: Uint8Array[] = [];
   readonly feeds: Uint8Array[] = [];
+  /** openDir 调用过的路径：用来验收「同目录只扫一次」这类批量行为。 */
+  readonly openDirCalls: string[] = [];
 
   disposeCalls = 0;
   writeError: Error | null = null;
@@ -461,6 +463,7 @@ export class FakeSFTPClient {
   }
 
   openDir(path: string): Promise<Uint8Array> {
+    this.openDirCalls.push(path);
     this.nextDirHandle += 1;
     const id = this.nextDirHandle;
     this.dirHandles.set(id, path);

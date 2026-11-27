@@ -60,6 +60,8 @@ export interface Channel {
    *  （Worker 版一路通道一条连接，关即断；Go 版才有「shell 按空闲 TTL 保留可复用」，
    *   这里的语义已经不同，别按 Go 版的假设理解。） */
   close: () => void
+  /** 手动重开一路打开失败的通道：首次 open 失败后，用户改完密码/网络再试一次，不必重开标签。 */
+  retry: () => void
 }
 
 export interface Hub {
@@ -578,6 +580,13 @@ export function createHub(url = hubUrl()): Hub {
       frame: (payload, end) => sendFrame(b, payload, end ?? false),
       waitAck: (bytes) => waitAck(b, bytes),
       close: () => detach(b),
+      // 只在非 open 状态重开：已经好的通道被"重试"一次会把正在用的 SSH 连接踢掉。
+      retry: () => {
+        if (b.state.value === 'open') return
+        b.state.value = 'opening'
+        if (isOpen()) void reopen(b)
+        else connect()
+      },
     }
   }
 
