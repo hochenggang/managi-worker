@@ -61,6 +61,7 @@ const postJson = (path: string, body: unknown, env = makeEnv(), headers: Record<
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 // ===== 口令闸 =====
@@ -271,8 +272,27 @@ describe('GET /api/version', () => {
 
 // ===== /api 通用规则 =====
 //
-// 现在只剩 /api/version 一条 GET。任何其它 /api 路径 —— 包括已删除的
+// /api/version 是 GET，/api/webdav 是 POST。任何其它 /api 路径 —— 包括已删除的
 // /api/ssh/batch 与 /api/sftp/download —— 都直说「不认识」，不装成 405。
+
+describe('POST /api/webdav', () => {
+  it('交给 WebDAV 代理，不在静态资源里兜底', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 207 })));
+    const response = await postJson('/api/webdav', {
+      server: 'https://dav.example/dav/',
+      username: 'u',
+      password: 'p',
+      action: 'test',
+    });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ ok: true, status: 207 });
+  });
+
+  it('同样受口令闸保护', async () => {
+    const response = await postJson('/api/webdav', {}, makeEnv({ MANAGI_AUTH: 'ops:s3cret' }));
+    expect(response.status).toBe(401);
+  });
+});
 
 describe('/api 未知路径', () => {
   it('未知路径 → 404，并把方法与路径回显出来', async () => {

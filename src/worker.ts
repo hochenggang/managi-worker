@@ -1,15 +1,15 @@
-// Worker 入口：访问口令 + WebSocket 入口 + 静态资源兜底。
+// Worker 入口：访问口令 + WebSocket 入口 + WebDAV 备份代理 + 静态资源兜底。
 //
 //   GET  /ws           → WebSocket 升级，转给 Durable Object（按 client_id 定位）
 //   GET  /api/version  → 报出当前部署的版本信息（判断线上跑的是哪一版）
+//   POST /api/webdav   → WebDAV 测试/导出/导入（固定走 /managi/config.json）
 //   其余               → 交给 [assets] 绑定的静态资源（单文件 SPA）
 //
-// HTTP 上只有这两条：终端、文件收发全部走 /ws 一条连接。
-// 这里不再有 POST /api/* —— 没有「服务端替你连一批机器」这种请求，
-// 连接的生命周期就永远绑在一条 WebSocket 上，断开即释放。
+// 终端、文件收发仍然全部走 /ws 一条连接；WebDAV 代理是唯一一条会主动出站的 HTTP 路由。
 
 import { messageOf } from './util';
 import { checkAuth, unauthorizedResponse } from './auth';
+import { handleWebdavRequest } from './webdav';
 import type { Env } from './types';
 
 export { ManagiSessionDO } from './durable-object';
@@ -42,6 +42,11 @@ export default {
       if (url.pathname === '/api/version') {
         const version = versionResponse(env);
         return auth.setCookie ? withCookie(version, auth.setCookie) : version;
+      }
+
+      if (url.pathname === '/api/webdav') {
+        const response = await handleWebdavRequest(request);
+        return auth.setCookie ? withCookie(response, auth.setCookie) : response;
       }
 
       // 已删除的接口要说明白，别让旧前端对着 404 猜。

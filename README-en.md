@@ -24,6 +24,10 @@ Then add a host on the left (address, port, username, password or private key) a
 
 Files and folders can be dragged straight into the current remote directory. Each item gets its own progress row; one failure doesn't stop the rest, and a dropped link is retried once from the remote `.part` offset.
 
+## WebDAV backup
+
+Under Settings → Data there are **WebDAV Config Export / WebDAV Config Import**. The first click asks for the server URL, username and password, and saves them only after a successful connectivity test. Credentials live in this browser's `localStorage`; they are never written into or exported with the config. Once configured, an extra **Sign out WebDAV** button clears the local credentials. Backups always go to `<server>/managi/config.json` and overwrite the previous copy.
+
 ## Now change that password
 
 `admin` / `admin` exists so the first deploy works. Everyone knows it, and it reaches your servers, so replace it.

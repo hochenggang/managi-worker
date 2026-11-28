@@ -1,0 +1,185 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import SettingsView from '@/views/SettingsView.vue'
+import { useNodesStore } from '@/stores/nodesStore'
+import { useShortcutsStore } from '@/stores/shortcutsStore'
+import kh from '@/locales/zh.json'
+
+const { mockTest, mockExport, mockImport, mockHandleError, mockHandleMsg, mockConfirm } = vi.hoisted(() => ({
+  mockTest: vi.fn(),
+  mockExport: vi.fn(),
+  mockImport: vi.fn(),
+  mockHandleError: vi.fn(),
+  mockHandleMsg: vi.fn(),
+  mockConfirm: vi.fn(() => Promise.resolve(true)),
+}))
+
+vi.mock('@/webdav', async (importActual) => ({
+  ...(await importActual<typeof import('@/webdav')>()),
+  testWebdav: mockTest,
+  exportToWebdav: mockExport,
+  importFromWebdav: mockImport,
+}))
+
+vi.mock('@/helper', async (importActual) => ({
+  ...(await importActual<typeof import('@/helper')>()),
+  handleError: mockHandleError,
+  handleMsg: mockHandleMsg,
+  toErrorMessage: (value: unknown) => (value instanceof Error ? value.message : String(value)),
+}))
+
+vi.mock('@/composables/useConfirm', () => ({
+  useConfirm: () => ({ confirm: mockConfirm, confirmState: { value: {} }, accept: vi.fn(), cancel: vi.fn() }),
+}))
+
+vi.mock('vue-i18n', () => ({
+  useI18n: () => ({ t: (key: string, params?: Record<string, string>) => (params ? `${key}:${JSON.stringify(params)}` : key), locale: { value: 'zh' } }),
+}))
+
+const ACCOUNT_KEY = 'managi-webdav-account'
+const account = { server: 'https://dav.example/dav/', username: 'u@example.com', password: 'p' }
+
+function mountSettings() {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  return mount(SettingsView, { global: { plugins: [pinia] } })
+}
+
+async function openData(wrapper: ReturnType<typeof mountSettings>): Promise<void> {
+  const nav = wrapper.findAll('.nav-item').find((item) => item.text() === 'settings.data.title')
+  expect(nav).toBeTruthy()
+  await nav!.trigger('click')
+}
+
+function dataButtons(wrapper: ReturnType<typeof mountSettings>) {
+  return wrapper.findAll('.data-actions button')
+}
+
+async function fillAccount(wrapper: ReturnType<typeof mountSettings>): Promise<void> {
+  const fields = wrapper.findAll('.webdav-field input')
+  expect(fields).toHaveLength(3)
+  await fields[0].setValue('https://dav.example/dav')
+  await fields[1].setValue('u@example.com')
+  await fields[2].setValue('p')
+}
+
+const validConfig = JSON.stringify({
+  version: 3,
+  nodes: {
+    n1: { host: '10.0.0.1', port: 22, username: 'root', auth_type: 'password', auth_value: 'x' },
+  },
+  groups: ['prod'],
+  shortcuts: [],
+  settings: {},
+})
+
+describe('SettingsView WebDAV', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    mockConfirm.mockResolvedValue(true)
+    mockTest.mockResolvedValue(undefined)
+    mockExport.mockResolvedValue(undefined)
+    mockImport.mockResolvedValue(validConfig)
+  })
+
+  it('数据页按钮顺序与文案：配置导出/导入在前，WebDAV 两项在后；未配账号时不显示退出', async () => {
+    const wrapper = mountSettings()
+    await openData(wrapper)
+
+    const buttons = dataButtons(wrapper)
+    expect(buttons.map((b) => b.text())).toEqual([
+      'settings.data.export',
+      'settings.data.import',
+      'settings.data.webdavExport',
+      'settings.data.webdavImport',
+    ])
+    expect(buttons.some((b) => b.classes().includes('danger-button'))).toBe(false)
+
+    // 产品文案必须把「配置」提到前面，而不是原来的「导出配置」
+    expect(kh.settings.data.export).toBe('配置导出')
+    expect(kh.settings.data.import).toBe('配置导入')
+
+    wrapper.unmount()
+  })
+
+  it('未配置账号时，点 WebDAV 导出先弹账号框；测试成功才保存并继续导出', async () => {
+    const wrapper = mountSettings()
+    await openData(wrapper)
+    await dataButtons(wrapper)[2].trigger('click')
+    expect(wrapper.find('.webdav-dialog').exists()).toBe(true)
+
+    await fillAccount(wrapper)
+    await wrapper.find('.webdav-primary').trigger('click')
+    await flushPromises()
+
+    expect(mockTest).toHaveBeenCalledWith(account)
+    expect(mockExport).toHaveBeenCalledTimes(1)
+    expect(mockExport.mock.calls[0]![0]).toEqual(account)
+    const config = JSON.parse(mockExport.mock.calls[0]![1] as string)
+    expect(config.version).toBe(3)
+    // 账号不写进配置文件
+    expect(JSON.stringify(config)).not.toContain('u@example.com')
+    expect(JSON.parse(localStorage.getItem(ACCOUNT_KEY)!)?.username).toBe('u@example.com')
+    expect(wrapper.find('.webdav-dialog').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('连通性测试失败：保留弹窗、显示原因、不保存账号，也不执行原操作', async () => {
+    mockTest.mockRejectedValueOnce(new Error('账号或密码不正确'))
+    const wrapper = mountSettings()
+    await openData(wrapper)
+    await dataButtons(wrapper)[3].trigger('click')
+    await fillAccount(wrapper)
+    await wrapper.find('.webdav-primary').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.webdav-dialog').exists()).toBe(true)
+    expect(wrapper.find('.webdav-error').text()).toContain('账号或密码不正确')
+    expect(localStorage.getItem(ACCOUNT_KEY)).toBeNull()
+    expect(mockImport).not.toHaveBeenCalled()
+
+    wrapper.unmount()
+  })
+
+  it('已配置账号时直接执行 WebDAV 导入，不再弹账号框', async () => {
+    localStorage.setItem(ACCOUNT_KEY, JSON.stringify(account))
+    const wrapper = mountSettings()
+    await openData(wrapper)
+    expect(dataButtons(wrapper)).toHaveLength(5)
+
+    await dataButtons(wrapper)[3].trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.webdav-dialog').exists()).toBe(false)
+    expect(mockImport).toHaveBeenCalledWith(account)
+    expect(Object.values(useNodesStore().nodes)).toEqual([
+      expect.objectContaining({ host: '10.0.0.1', username: 'root' }),
+    ])
+    expect(useNodesStore().groups).toEqual(['prod'])
+    expect(useShortcutsStore().shortcuts).toEqual([])
+    expect(mockHandleMsg).toHaveBeenCalledWith('settings.data.webdavImportSuccess')
+
+    wrapper.unmount()
+  })
+
+  it('退出 WebDAV 账号：按钮为主题红色，确认后清掉本地账号并隐藏按钮', async () => {
+    localStorage.setItem(ACCOUNT_KEY, JSON.stringify(account))
+    const wrapper = mountSettings()
+    await openData(wrapper)
+
+    const logout = dataButtons(wrapper)[4]
+    expect(logout.classes()).toContain('danger-button')
+    await logout.trigger('click')
+    await flushPromises()
+
+    expect(mockConfirm).toHaveBeenCalledWith('settings.data.webdavLogoutConfirm')
+    expect(localStorage.getItem(ACCOUNT_KEY)).toBeNull()
+    expect(dataButtons(wrapper)).toHaveLength(4)
+    expect(mockHandleMsg).toHaveBeenCalledWith('settings.data.webdavLogoutSuccess')
+
+    wrapper.unmount()
+  })
+})

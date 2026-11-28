@@ -72,23 +72,75 @@
         <div v-else-if="currentSection === 'data'" key="data" class="settings-group">
           <h2>{{ t('settings.data.title') }}</h2>
           <p class="setting-desc">{{ t('settings.data.desc') }}</p>
-          <div class="setting-actions">
+          <div class="setting-actions data-actions">
             <button class="small-button" @click="exportConfig">{{ t('settings.data.export') }}</button>
             <button class="small-button" @click="importConfig">{{ t('settings.data.import') }}</button>
+            <button class="small-button" :disabled="webdavBusy || webdavTesting" @click="startWebdav('export')">
+              {{ t('settings.data.webdavExport') }}
+            </button>
+            <button class="small-button" :disabled="webdavBusy || webdavTesting" @click="startWebdav('import')">
+              {{ t('settings.data.webdavImport') }}
+            </button>
+            <button v-if="webdavConfigured" class="small-button danger-button"
+              :disabled="webdavBusy || webdavTesting" @click="logoutWebdav">
+              {{ t('settings.data.webdavLogout') }}
+            </button>
           </div>
+          <p v-if="webdavConfigured && webdavAccount" class="setting-desc webdav-account">
+            {{ t('settings.data.webdavAccount', { server: webdavAccount.server, username: webdavAccount.username }) }}
+          </p>
         </div>
       </Transition>
     </section>
+
+    <Modal v-if="webdavDialogVisible" @close="closeWebdavDialog">
+      <div class="webdav-dialog">
+        <h3>{{ t('settings.data.webdavConfigTitle') }}</h3>
+        <p class="setting-desc">{{ t('settings.data.webdavConfigDesc') }}</p>
+        <label class="webdav-field">
+          <span>{{ t('settings.data.webdavServer') }}</span>
+          <input v-model="webdavForm.server" type="url" maxlength="2048"
+            :placeholder="t('settings.data.webdavServerPlaceholder')"
+            autocomplete="url" @keyup.enter="confirmWebdavAccount" />
+        </label>
+        <label class="webdav-field">
+          <span>{{ t('settings.data.webdavUsername') }}</span>
+          <input v-model="webdavForm.username" type="text" maxlength="256" autocomplete="username"
+            @keyup.enter="confirmWebdavAccount" />
+        </label>
+        <label class="webdav-field">
+          <span>{{ t('settings.data.webdavPassword') }}</span>
+          <input v-model="webdavForm.password" type="password" maxlength="1024" autocomplete="current-password"
+            @keyup.enter="confirmWebdavAccount" />
+        </label>
+        <p v-if="webdavDialogError" class="webdav-error">{{ webdavDialogError }}</p>
+        <div class="webdav-dialog-actions">
+          <button class="small-button" :disabled="webdavTesting" @click="closeWebdavDialog">
+            {{ t('settings.data.webdavCancel') }}
+          </button>
+          <button class="small-button webdav-primary" :disabled="webdavTesting" @click="confirmWebdavAccount">
+            {{ webdavTesting ? t('settings.data.webdavTesting') : t('settings.data.webdavTestAndSave') }}
+          </button>
+        </div>
+      </div>
+    </Modal>
   </main>
 </template>
 
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
+import { ref, watch, computed, reactive, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import Modal from '@/components/Modal.vue'
 import { useSettingsStore, TERMINAL_FONT_OPTIONS, type ThemeName, type Settings } from '@/stores/settingsStore'
 import { useNodesStore } from '@/stores/nodesStore'
 import { useShortcutsStore } from '@/stores/shortcutsStore'
+import { useConfirm } from '@/composables/useConfirm'
 import { handleError, handleMsg, toErrorMessage } from '@/helper'
+import {
+  clearWebdavAccount, exportToWebdav, importFromWebdav, loadWebdavAccount,
+  normalizeWebdavServer, saveWebdavAccount, testWebdav, WEBDAV_ACCOUNT_STORAGE_KEY,
+  type WebdavAccount,
+} from '@/webdav'
 import type { ApiNode, AppConfig, OldApiNode, ShortcutItem } from '@/protocol/types'
 import { oldApiNodeConvert } from '@/api'
 
@@ -96,8 +148,19 @@ const { t, locale } = useI18n()
 const settingsStore = useSettingsStore()
 const nodesStore = useNodesStore()
 const shortcutsStore = useShortcutsStore()
+const { confirm } = useConfirm()
 
 const currentSection = ref('appearance')
+const MAX_CONFIG_BYTES = 5 * 1024 * 1024
+
+const webdavAccount = ref<WebdavAccount | null>(loadWebdavAccount())
+const webdavDialogVisible = ref(false)
+const webdavTesting = ref(false)
+const webdavBusy = ref(false)
+const webdavDialogError = ref('')
+const pendingWebdavAction = ref<'export' | 'import' | null>(null)
+const webdavForm = reactive({ server: '', username: '', password: '' })
+const webdavConfigured = computed(() => webdavAccount.value !== null)
 
 const sections = computed(() => {
   // t() 本身依赖 locale，locale 变化时 computed 自动重新求值
@@ -119,7 +182,7 @@ const themes = [
 
 const fontOptions = TERMINAL_FONT_OPTIONS
 
-function exportConfig(): void {
+function buildConfigJson(): string {
   shortcutsStore.ensureLoaded()
   const config: AppConfig = {
     version: 3,
@@ -128,7 +191,11 @@ function exportConfig(): void {
     shortcuts: shortcutsStore.shortcuts,
     settings: { ...settingsStore.settings },
   }
-  const blob = new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' })
+  return JSON.stringify(config, null, 2)
+}
+
+function exportConfig(): void {
+  const blob = new Blob([buildConfigJson()], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -146,71 +213,226 @@ function importConfig(): void {
   input.onchange = () => {
     const file = input.files?.[0]
     if (!file) return
+    if (file.size > MAX_CONFIG_BYTES) {
+      handleError(t('settings.data.importTooLarge'))
+      return
+    }
     const reader = new FileReader()
+    reader.onerror = () => handleError(`${t('settings.data.importError')} ${toErrorMessage(reader.error)}`)
     reader.onload = () => {
       try {
-        const raw = JSON.parse(reader.result as string)
-        if (typeof raw !== 'object' || raw === null) {
-          handleError(t('settings.data.importError'))
-          return
-        }
-
-        const isV3Config = Object.prototype.hasOwnProperty.call(raw, 'nodes')
-        const inputNodes = isV3Config
-          ? (raw.nodes as Record<string, ApiNode | OldApiNode>)
-          : (raw as Record<string, ApiNode | OldApiNode>)
-        const inputShortcuts = isV3Config ? (raw.shortcuts as ShortcutItem[] | undefined) : undefined
-        const inputGroups = isV3Config ? (raw.groups as string[] | undefined) : undefined
-        const inputSettings = isV3Config ? (raw.settings as Partial<Settings> | undefined) : undefined
-
-        for (const [key1, rawNode] of Object.entries(inputNodes)) {
-          // 先转换为统一 ApiNode 格式，再校验必填字段与类型
-          const n = oldApiNodeConvert(rawNode)
-          if (typeof n.host !== 'string' || !n.host ||
-            typeof n.username !== 'string' || !n.username ||
-            typeof n.auth_type !== 'string' || !n.auth_type ||
-            typeof n.auth_value !== 'string' || !n.auth_value ||
-            typeof n.port !== 'number' || n.port < 1 || n.port > 65535) {
-            handleError(`${t('settings.data.importError')} -> [${key1}]`)
-            return
-          }
-        }
-
-        if (inputShortcuts !== undefined) {
-          if (!Array.isArray(inputShortcuts)) {
-            handleError(t('settings.data.importError'))
-            return
-          }
-          for (let i = 0; i < inputShortcuts.length; i++) {
-            const sc = inputShortcuts[i]
-            if (typeof sc?.label !== 'string' || typeof sc?.cmd !== 'string') {
-              handleError(`${t('settings.data.importError')} -> shortcuts[${i}]`)
-              return
-            }
-          }
-        }
-
-        if (inputSettings !== undefined && (typeof inputSettings !== 'object' || inputSettings === null)) {
-          handleError(t('settings.data.importError'))
-          return
-        }
-
-        nodesStore.setAllNodes(Object.values(inputNodes).map(oldApiNodeConvert), inputGroups)
-        if (inputShortcuts) {
-          shortcutsStore.setAll(inputShortcuts)
-        }
-        if (inputSettings) {
-          settingsStore.importSettings(inputSettings)
-        }
-
+        applyConfigText(reader.result as string)
         handleMsg(t('settings.data.importSuccess'))
       } catch (error) {
-        handleError(`${t('settings.data.importError')} ${toErrorMessage(error)}`)
+        handleError(toErrorMessage(error))
       }
     }
     reader.readAsText(file)
   }
 }
+
+/** applyConfigText 解析并整体替换节点/快捷命令/设置；文件导入与 WebDAV 导入共用这一套校验。 */
+function applyConfigText(text: string): void {
+  let raw: unknown
+  try {
+    raw = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch (error) {
+    throw new Error(`${t('settings.data.importError')} ${toErrorMessage(error)}`)
+  }
+  applyConfig(raw)
+}
+
+function applyConfig(raw: unknown): void {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(t('settings.data.importError'))
+  }
+
+  const config = raw as Record<string, unknown>
+  const isV3Config = Object.prototype.hasOwnProperty.call(config, 'nodes')
+  const inputNodes = isV3Config
+    ? (config.nodes as Record<string, ApiNode | OldApiNode> | undefined)
+    : (raw as Record<string, ApiNode | OldApiNode>)
+  const inputShortcuts = isV3Config ? (config.shortcuts as ShortcutItem[] | undefined) : undefined
+  const inputGroups = isV3Config ? (config.groups as string[] | undefined) : undefined
+  const inputSettings = isV3Config ? (config.settings as Partial<Settings> | undefined) : undefined
+
+  if (typeof inputNodes !== 'object' || inputNodes === null || Array.isArray(inputNodes)) {
+    throw new Error(t('settings.data.importError'))
+  }
+
+  for (const [key1, rawNode] of Object.entries(inputNodes)) {
+    if (typeof rawNode !== 'object' || rawNode === null || Array.isArray(rawNode)) {
+      throw new Error(`${t('settings.data.importError')} -> [${key1}]`)
+    }
+    // 先转换为统一 ApiNode 格式，再校验必填字段与类型
+    const n = oldApiNodeConvert(rawNode)
+    if (typeof n.host !== 'string' || !n.host ||
+      typeof n.username !== 'string' || !n.username ||
+      typeof n.auth_type !== 'string' || !n.auth_type ||
+      typeof n.auth_value !== 'string' || !n.auth_value ||
+      typeof n.port !== 'number' || n.port < 1 || n.port > 65535) {
+      throw new Error(`${t('settings.data.importError')} -> [${key1}]`)
+    }
+  }
+
+  if (inputShortcuts !== undefined) {
+    if (!Array.isArray(inputShortcuts)) throw new Error(t('settings.data.importError'))
+    for (let i = 0; i < inputShortcuts.length; i++) {
+      const sc = inputShortcuts[i]
+      if (typeof sc?.label !== 'string' || typeof sc?.cmd !== 'string') {
+        throw new Error(`${t('settings.data.importError')} -> shortcuts[${i}]`)
+      }
+    }
+  }
+
+  if (inputGroups !== undefined) {
+    if (!Array.isArray(inputGroups) || inputGroups.some((group) => typeof group !== 'string')) {
+      throw new Error(`${t('settings.data.importError')} -> groups`)
+    }
+  }
+
+  if (inputSettings !== undefined
+    && (typeof inputSettings !== 'object' || inputSettings === null || Array.isArray(inputSettings))) {
+    throw new Error(`${t('settings.data.importError')} -> settings`)
+  }
+
+  nodesStore.setAllNodes(Object.values(inputNodes).map(oldApiNodeConvert), inputGroups)
+  if (inputShortcuts) {
+    shortcutsStore.setAll(inputShortcuts)
+  }
+  if (inputSettings) {
+    settingsStore.importSettings(inputSettings)
+  }
+}
+
+// ===== WebDAV 备份 =====
+
+function startWebdav(action: 'export' | 'import'): void {
+  if (webdavBusy.value || webdavTesting.value) return
+  // 以 localStorage 为准重新读一次：另一个标签页可能刚退出账号
+  const saved = loadWebdavAccount()
+  webdavAccount.value = saved
+  if (!saved) {
+    openWebdavDialog(action)
+    return
+  }
+  void runWebdavAction(action, saved)
+}
+
+function openWebdavDialog(action: 'export' | 'import'): void {
+  pendingWebdavAction.value = action
+  webdavForm.server = ''
+  webdavForm.username = ''
+  webdavForm.password = ''
+  webdavDialogError.value = ''
+  webdavDialogVisible.value = true
+}
+
+function closeWebdavDialog(): void {
+  // 测试在途时不让点遮罩/取消把对话框关掉，否则用户看不到结果也不知道账号有没有保存
+  if (webdavTesting.value) return
+  webdavDialogVisible.value = false
+  pendingWebdavAction.value = null
+  webdavDialogError.value = ''
+  webdavForm.password = ''
+}
+
+async function confirmWebdavAccount(): Promise<void> {
+  if (webdavTesting.value) return
+  const server = webdavForm.server.trim()
+  const username = webdavForm.username.trim()
+  const password = webdavForm.password
+  let url: URL
+  try {
+    url = new URL(server)
+  } catch {
+    webdavDialogError.value = t('settings.data.webdavInvalidServer')
+    return
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    webdavDialogError.value = t('settings.data.webdavInvalidProtocol')
+    return
+  }
+  if (url.username || url.password) {
+    webdavDialogError.value = t('settings.data.webdavCredentialInUrl')
+    return
+  }
+  if (!username || !password) {
+    webdavDialogError.value = t('settings.data.webdavMissingCredential')
+    return
+  }
+
+  const account: WebdavAccount = {
+    server: normalizeWebdavServer(server),
+    username,
+    password,
+  }
+  webdavTesting.value = true
+  webdavDialogError.value = ''
+  try {
+    // 先测连通与凭据，通过才允许落进 localStorage
+    await testWebdav(account)
+    try {
+      saveWebdavAccount(account)
+    } catch (error) {
+      webdavDialogError.value = `${t('settings.data.webdavSaveFailed')}：${toErrorMessage(error)}`
+      return
+    }
+    webdavAccount.value = account
+    webdavDialogVisible.value = false
+    const action = pendingWebdavAction.value
+    pendingWebdavAction.value = null
+    webdavForm.password = ''
+    if (action) await runWebdavAction(action, account)
+  } catch (error) {
+    webdavDialogError.value = `${t('settings.data.webdavTestFailed')}：${toErrorMessage(error)}`
+  } finally {
+    webdavTesting.value = false
+  }
+}
+
+async function runWebdavAction(action: 'export' | 'import', account: WebdavAccount): Promise<void> {
+  webdavBusy.value = true
+  try {
+    if (action === 'export') {
+      // 每次 PUT 到同一个 /managi/config.json，服务端直接覆盖上一份
+      await exportToWebdav(account, buildConfigJson())
+      handleMsg(t('settings.data.webdavExportSuccess'))
+      return
+    }
+    const text = await importFromWebdav(account)
+    applyConfigText(text)
+    handleMsg(t('settings.data.webdavImportSuccess'))
+  } catch (error) {
+    handleError(`${t('settings.data.webdavOperationFailed')}：${webdavErrorMessage(toErrorMessage(error))}`)
+  } finally {
+    webdavBusy.value = false
+  }
+}
+
+/** webdavErrorMessage 对凭据类错误补一句可执行的下一步，避免用户只在原地重试。 */
+function webdavErrorMessage(message: string): string {
+  if (/密码|账号|401|Unauthorized/i.test(message)) {
+    return `${message}；${t('settings.data.webdavRelogin')}`
+  }
+  return message
+}
+
+async function logoutWebdav(): Promise<void> {
+  if (webdavBusy.value || webdavTesting.value) return
+  if (!(await confirm(t('settings.data.webdavLogoutConfirm')))) return
+  clearWebdavAccount()
+  webdavAccount.value = null
+  handleMsg(t('settings.data.webdavLogoutSuccess'))
+}
+
+/** 另一个标签页改了账号时，当前页的「退出」按钮也要跟着出现/消失。 */
+function onWebdavStorage(event: StorageEvent): void {
+  if (event.key === WEBDAV_ACCOUNT_STORAGE_KEY) webdavAccount.value = loadWebdavAccount()
+}
+
+onMounted(() => window.addEventListener('storage', onWebdavStorage))
+onUnmounted(() => window.removeEventListener('storage', onWebdavStorage))
 
 function handleLanguageChange(): void {
   locale.value = settingsStore.settings.language
@@ -355,6 +577,77 @@ watch(
   display: flex;
   gap: 0.75rem;
   margin-top: 1rem;
+  flex-wrap: wrap;
+}
+
+.data-actions {
+  gap: 0.5rem;
+}
+
+.danger-button {
+  color: var(--color-red);
+  border-color: var(--color-red);
+}
+
+.danger-button:hover {
+  color: var(--color-red);
+  border-color: var(--color-red);
+}
+
+.webdav-account {
+  margin-top: 0.75rem;
+  word-break: break-all;
+}
+
+.webdav-dialog {
+  width: min(28rem, calc(100vw - 2rem));
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.webdav-dialog h3 {
+  margin: 0;
+  font-size: 1rem;
+  color: var(--color-font-1);
+}
+
+.webdav-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+  color: var(--color-font-2);
+}
+
+.webdav-field input {
+  padding: 0.4rem 0.5rem;
+  background-color: var(--color-input-bg);
+  border: 1px solid var(--color-border);
+  border-radius: 0;
+  color: var(--color-font-1);
+  font-size: 0.9rem;
+}
+
+.webdav-error {
+  margin: 0;
+  color: var(--color-red);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.webdav-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.webdav-primary {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-bg);
 }
 
 /* section 切换过渡：淡入 + 轻微上移 */

@@ -230,11 +230,13 @@ Cookie 值是 `过期时间戳.HMAC(时间戳)`，密钥由 `MANAGI_AUTH` 派生
 
 上传、下载、终端、批量命令，全部走 `/ws`。
 
-没有第二条 HTTP 通道，就不存在第二套要维护的鉴权、超时、Range 语义，也不会出现"终端好好的、下载接口莫名 401"这种事。
+工作台自身的第二条 HTTP 通道会带来第二套鉴权、超时、Range 语义，也会出现"终端好好的、下载接口莫名 401"这种事，所以这些能力都不再开 HTTP 接口。
 
 曾经有过 `/api/ssh/batch`（HTTP 批量）和 `/api/sftp/download`（HTTP Range 下载）。后者要支持断点续传，就得维护 `Range` 解析、`206`/`416`、`Content-Range` 一整套；而文件上限只有 10MB，断了重下比续传简单得多。所以两者都删了，批量改走 `exec` 通道。
 
 `/api/version` 保留，用来判断"线上跑的到底是哪一版"：它的 `deploy.timestamp` 能一眼分开"代码没改对"和"改动没部署"。
+
+`POST /api/webdav` 是唯一的例外：浏览器不能跨域对 WebDAV 服务器发 `PROPFIND`/`MKCOL`/`PUT`，只能由 Worker 代发。它不接受任意 URL + 任意方法，只代理固定路径 `<server>/managi/config.json` 的测试、导出、导入；WebDAV 账号密码由浏览器 `localStorage` 保存，随单次请求进入 Worker，不落盘、不写日志、不进入导出的配置文件。
 
 ## 7. 和 Go 版（managi-v3）的差异
 
@@ -251,7 +253,7 @@ Cookie 值是 `过期时间戳.HMAC(时间戳)`，密钥由 `MANAGI_AUTH` 派生
 
 ```
 src/
-├── worker.ts          入口：口令闸 + /ws + /api/version + 静态资源
+├── worker.ts          入口：口令闸 + /ws + /api/version + /api/webdav + 静态资源
 ├── durable-object.ts  一条 WebSocket = 一个实例：通道表、分发、会话表
 ├── session.ts         SSH 传输编排：握手、认证、通道生命周期
 ├── handlers.ts        通道处理器：PTY / Exec / SFTP
@@ -261,6 +263,7 @@ src/
 ├── protocol.ts        控制帧与二进制帧的编解码
 ├── dial.ts            建连：全工程唯一接触 cloudflare:sockets 的地方
 ├── auth.ts            访问口令：Basic Auth + 签名 Cookie
+├── webdav.ts          WebDAV 备份代理：测试/导出/导入，固定写 /managi/config.json
 ├── host-keys.ts       TOFU 主机密钥，落 KV
 ├── security.ts        SSRF 防护
 ├── node.ts            节点校验与配置转换
