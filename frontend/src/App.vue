@@ -1,10 +1,11 @@
 <script setup lang="ts">
 // 根布局组件：左侧节点列表 + 右侧多标签工作区。
 // 标签页通过 tabsStore 管理；所有标签组件实例保持挂载（v-show），以实现后台连接保活。
-import { onBeforeMount } from 'vue'
+import { onBeforeMount, watch } from 'vue'
 import NodeList from '@/components/NodeList.vue'
 import TabBar from '@/components/TabBar.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import PromptDialog from '@/components/PromptDialog.vue'
 import CmdsView from '@/views/CmdsView.vue'
 import TerminalTab from '@/views/TerminalTab.vue'
 import SftpTab from '@/views/SftpTab.vue'
@@ -34,14 +35,29 @@ function resolveComponent(type: TabItem['type']) {
 
 onBeforeMount(() => {
   settingsStore.setTheme(settingsStore.settings.theme)
-  i18n.global.locale.value = settingsStore.settings.language
-  localStorage.setItem('lang', settingsStore.settings.language)
 })
+
+// 语言只有一个同步出口：设置页、配置导入、浏览器默认值最终都落在这里，
+// 避免某个入口只改 locale 不改 <html lang> 或漏写旧版的 lang 键。
+watch(
+  () => settingsStore.settings.language,
+  (language) => {
+    i18n.global.locale.value = language
+    document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en'
+    try {
+      localStorage.setItem('lang', language)
+    } catch {
+      // 存储被禁用不影响当前页的语言切换
+    }
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
   <notifications position="bottom center"  />
   <ConfirmDialog />
+  <PromptDialog />
   <div class="app-root" :style="{ '--sidebar-width': width }">
     <NodeList />
     <main class="workspace">

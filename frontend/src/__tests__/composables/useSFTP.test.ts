@@ -271,6 +271,52 @@ describe('useSFTP', () => {
     expect(s.uploadProgress.value).toBe(100)
   })
 
+  // 上传进度按服务端 ack 走：ack 代表这一片已经写进 SFTP 句柄，
+  // frame() 只是交给浏览器发送缓冲，二者不能在界面上混为一谈。
+  it('upload 进度跟随服务端 ack，而不是 frame() 发出的字节', async () => {
+    const { s, chan } = mountSFTP()
+    await settleAutoList(chan, '/home/user')
+
+    const p = s.upload('/remote', file('t.bin', 10))
+    chan.lastRequest('upload').ok({ offset: 0, chunk_size: 4 })
+    await vi.waitFor(() => expect(chan.frames.length).toBe(4))
+
+    // 帧已经全发完，但服务端只确认了第一片：进度必须是 40%，而不是 100%。
+    chan.acked.value = 4
+    await nextTick()
+    expect(s.uploadProgress.value).toBe(40)
+    expect(s.uploadBytes.value).toBe(4)
+
+    chan.acked.value = 8
+    await nextTick()
+    expect(s.uploadProgress.value).toBe(80)
+    expect(s.uploadBytes.value).toBe(8)
+
+    chan.emit('upload_end', { chan: 1, size: 10 })
+    await p
+    expect(s.uploadProgress.value).toBe(100)
+    expect(s.uploadBytes.value).toBe(10)
+  })
+
+  // 续传时服务端已经有一段 .part：ack 只算本轮新写，进度要加回 offset。
+  it('upload 续传时进度把已落盘的 offset 计入', async () => {
+    const { s, chan } = mountSFTP()
+    await settleAutoList(chan, '/home/user')
+
+    const p = s.upload('/remote', file('t.bin', 10))
+    chan.lastRequest('upload').ok({ offset: 4, chunk_size: 2 })
+    await vi.waitFor(() => expect(chan.frames.length).toBe(4))
+
+    chan.acked.value = 2
+    await nextTick()
+    expect(s.uploadProgress.value).toBe(60)
+    expect(s.uploadBytes.value).toBe(6)
+
+    chan.emit('upload_end', { chan: 1, size: 10 })
+    await p
+    expect(s.uploadProgress.value).toBe(100)
+  })
+
   // 服务端积压中止通道时会先回 error 再放行走完的等待者：上传循环必须在复核点收手，
   // 否则会对着一条不会再回 ack 的死通道永远发下去
   it('等窗口期间通道出错：以该错误收尾，不再续发数据帧', async () => {
@@ -404,10 +450,14 @@ describe('useSFTP', () => {
 
     chan.push(new Uint8Array([1, 2, 3]))
     expect(s.downloadProgress.value).toBe(50)
+    expect(s.downloadBytes.value).toBe(3)
+    expect(s.downloadSize.value).toBe(6)
+    expect(s.downloadName.value).toBe('file.txt')
     chan.push(new Uint8Array([4, 5, 6]), true)
     await p
     // 落盘后复位，工具栏回到普通下载图标
     expect(s.downloadProgress.value).toBe(0)
+    expect(s.downloadBytes.value).toBe(0)
   })
 
   it('download：文件超过 10MB 直接拒绝，连请求都不发', async () => {

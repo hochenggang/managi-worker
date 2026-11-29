@@ -79,6 +79,7 @@ import IconFinder from '@/components/icons/IconFinder.vue'
 import IconSetting from '@/components/icons/IconSetting.vue'
 import { useSidebar } from '@/composables/useSidebar'
 import { useConfirm } from '@/composables/useConfirm'
+import { usePrompt } from '@/composables/usePrompt'
 import { flyToTab } from '@/composables/flyToTab'
 import { useI18n } from 'vue-i18n'
 
@@ -177,6 +178,7 @@ function editNode(node: ApiNode): void {
 }
 
 const { confirm } = useConfirm()
+const { prompt } = usePrompt()
 
 async function confirmDeleteNode(node: ApiNode): Promise<void> {
   // 用 Modal 确认对话框替代原生 confirm()
@@ -185,26 +187,53 @@ async function confirmDeleteNode(node: ApiNode): Promise<void> {
   }
 }
 
-function createGroup(): void {
-  const name = window.prompt(t('sidebar.newGroupPlaceholder'))
-  if (name) nodesStore.addGroup(name.trim())
+async function createGroup(): Promise<void> {
+  const name = await prompt({
+    title: t('sidebar.newGroup'),
+    message: t('sidebar.newGroupHint'),
+    placeholder: t('sidebar.newGroupPlaceholder'),
+    confirmText: t('common.confirm'),
+    cancelText: t('common.cancel'),
+    maxLength: 64,
+    validate: (value) => nodesStore.groups.includes(value)
+      ? t('sidebar.groupExists')
+      : null,
+  })
+  if (name) nodesStore.addGroup(name)
+}
+
+async function renameGroup(group: string): Promise<void> {
+  const name = await prompt({
+    title: t('sidebar.renameGroup'),
+    message: t('sidebar.renameGroupHint', { group }),
+    initialValue: group,
+    placeholder: t('sidebar.renameGroupPlaceholder'),
+    confirmText: t('common.confirm'),
+    cancelText: t('common.cancel'),
+    maxLength: 64,
+    validate: (value) => value !== group && nodesStore.groups.includes(value)
+      ? t('sidebar.groupExists')
+      : null,
+  })
+  if (name && name !== group) nodesStore.renameGroup(group, name)
 }
 
 function showGroupMenu(event: MouseEvent, group: string): void {
   const items: { label: string; action?: () => void; danger?: boolean }[] = []
   if (group === ALL_HOSTS_GROUP) {
-    items.push({ label: t('sidebar.newGroup'), action: createGroup })
+    items.push({ label: t('sidebar.newGroup'), action: () => { void createGroup() } })
   } else {
     items.push({
-      label: t('sidebar.renameGroup'), action: () => {
-        const name = window.prompt(t('sidebar.renameGroupPlaceholder'), group)
-        if (name) nodesStore.renameGroup(group, name.trim())
-      }
+      label: t('sidebar.renameGroup'), action: () => { void renameGroup(group) },
     })
     items.push({
       label: t('sidebar.deleteGroup'), danger: true, action: async () => {
-        // 用 Modal 确认对话框替代原生 confirm()
-        if (await confirm(`${t('sidebar.deleteGroupConfirm')} ${group}?`)) nodesStore.removeGroup(group)
+        // 用 Modal 确认对话框替代原生 confirm()；有组员时把「会移到未分组」说清楚
+        const affected = Object.values(nodesStore.nodes).filter((node) => node.group === group).length
+        const message = affected > 0
+          ? t('sidebar.deleteGroupWithNodes', { group, n: affected })
+          : t('sidebar.deleteGroupEmpty', { group })
+        if (await confirm(message)) nodesStore.removeGroup(group)
       }
     })
   }

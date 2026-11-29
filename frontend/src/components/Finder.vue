@@ -12,76 +12,54 @@
           </span>
         </div>
         <div class="actions">
-          <button class="small-button" @click="refresh" :disabled="loading"
+          <button class="small-button" @click="refresh" :disabled="loading || isDeleting" :aria-busy="loading"
             :title="t('finder.actions.reflush')">
-            <svg viewBox="0 0 24 24" width="16" height="16">
+            <Spinner v-if="loading" :size="16" :thicknesses="2" inherit-color />
+            <svg v-else viewBox="0 0 24 24" width="16" height="16">
               <path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" />
             </svg>
           </button>
-          <button class="small-button" @click="createFolder" :disabled="!directoryReady"
+          <button class="small-button" @click="createFolder" :disabled="!directoryReady || isDeleting"
             :title="t('finder.actions.newDir')">
             <svg viewBox="0 0 24 24" width="16" height="16">
               <path d="M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z" />
             </svg>
           </button>
-          <button class="small-button" @click="uploadFile" :disabled="isUploading || !directoryReady"
-            :class="{ uploading: isUploading }" :title="t('finder.actions.upload')">
-            <svg v-if="!isUploading" viewBox="0 0 24 24" width="16" height="16">
-              <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
-            </svg>
-            <CirclePercent v-else :percent="uploadProgress" />
-          </button>
-          <button class="small-button" @click="downloadSelected"
-            :disabled="!selectedFile || selectedFile.is_dir || isDownloading || isUploading || !directoryReady"
-            :title="t('finder.actions.download')">
-            <svg v-if="!isDownloading" viewBox="0 0 24 24" width="16" height="16">
-              <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z" />
-            </svg>
-            <CirclePercent v-else :percent="downloadProgress" />
-          </button>
+          <span class="tip-anchor upload-tip-anchor" @mouseenter="openUploadTip" @mouseleave="scheduleCloseUploadTip"
+            @focusin="openUploadTip" @focusout="scheduleCloseUploadTip">
+            <button class="small-button" @click="uploadFile"
+              :disabled="isUploading || isDeleting || !directoryReady"
+              :class="{ uploading: isUploading, 'has-failure': transferFailed > 0 }"
+              :aria-label="t('finder.actions.upload')" :aria-describedby="uploadTipVisible ? 'upload-transfer-tip' : undefined">
+              <svg v-if="!isUploading" viewBox="0 0 24 24" width="16" height="16">
+                <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
+              </svg>
+              <CirclePercent v-else :percent="uploadProgress" />
+              <span v-if="transferFailed > 0" class="tip-badge" aria-hidden="true">{{ transferFailed }}</span>
+            </button>
+          </span>
+          <span class="tip-anchor download-tip-anchor" @mouseenter="openDownloadTip" @mouseleave="scheduleCloseDownloadTip"
+            @focusin="openDownloadTip" @focusout="scheduleCloseDownloadTip">
+            <button class="small-button" @click="downloadSelected"
+              :disabled="!selectedFile || selectedFile.is_dir || isDownloading || isUploading || isDeleting || !directoryReady"
+              :class="{ downloading: isDownloading }" :aria-label="t('finder.actions.download')"
+              :aria-describedby="downloadTipVisible ? 'download-transfer-tip' : undefined">
+              <svg v-if="!isDownloading" viewBox="0 0 24 24" width="16" height="16">
+                <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z" />
+              </svg>
+              <CirclePercent v-else :percent="downloadProgress" />
+            </button>
+          </span>
+
           <button class="small-button" @click="deleteSelected"
-            :disabled="!selectedFile || isUploading || isDownloading"
+            :disabled="!selectedFile || isUploading || isDownloading || isDeleting"
+            :aria-busy="isDeleting"
             :title="t('finder.actions.delete')">
-            <svg viewBox="0 0 24 24" width="16" height="16">
+            <Spinner v-if="isDeleting" :size="16" :thicknesses="2" inherit-color />
+            <svg v-else viewBox="0 0 24 24" width="16" height="16">
               <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z" />
             </svg>
           </button>
-        </div>
-      </div>
-
-      <!-- 传输队列：只列「在跑的 + 失败的」，全部成功后自动收起，结果由通知交代 -->
-      <div v-if="transferTotal > 0 && (transferBusy || transferFailed > 0)" class="transfer-panel">
-        <div class="transfer-head">
-          <span class="transfer-title">
-            {{ t('finder.transfer.title') }}
-            <b>{{ transferDone }}/{{ transferTotal }}</b>
-            <span v-if="transferFailed" class="transfer-failed-count">
-              {{ t('finder.transfer.failedCount', { n: transferFailed }) }}
-            </span>
-          </span>
-          <div class="transfer-actions">
-            <span v-if="transferActive" class="transfer-active" :title="transferActive">{{ transferActive }}</span>
-            <button v-if="transferFailed > 0 && !transferBusy" class="small-button" @click="retryTransfers">
-              {{ t('finder.transfer.retry') }}
-            </button>
-            <button class="small-button" :disabled="transferBusy" @click="clearTransfers"
-              :title="t('finder.transfer.clear')">×</button>
-          </div>
-        </div>
-        <div v-if="transferRows.length" class="transfer-rows">
-          <div v-for="row in transferRows" :key="row.id" class="transfer-row" :class="row.status">
-            <div class="transfer-line">
-              <span class="transfer-name" :title="row.name">{{ row.name }}</span>
-              <span class="transfer-state">
-                <template v-if="row.status === 'uploading'">{{ row.progress }}%</template>
-                <template v-else-if="row.status === 'failed'">{{ row.error }}</template>
-                <template v-else>{{ t('finder.transfer.queued') }}</template>
-              </span>
-            </div>
-            <div v-if="row.status === 'uploading'" class="transfer-bar">
-              <i :style="{ width: `${row.progress}%` }"></i>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -171,21 +149,111 @@
         </div>
       </div>
 
+      <Tooltip :visible="uploadTipVisible" :x="uploadTipX" :y="uploadTipY"
+        @enter="keepUploadTip" @leave="scheduleCloseUploadTip">
+        <div id="upload-transfer-tip" class="tip-body">
+          <div class="tip-head">
+            <span class="tip-title">{{ t('finder.transfer.uploadTitle') }}</span>
+            <span v-if="transferTotal" class="tip-count">{{ transferDone }}/{{ transferTotal }}</span>
+          </div>
+
+          <template v-if="transferActiveItem">
+            <div class="tip-file" :title="transferActiveItem.name">{{ transferActiveItem.name }}</div>
+            <div class="tip-progress-line">
+              <span>{{ t('finder.transfer.progress') }}</span><b>{{ uploadProgress }}%</b>
+            </div>
+            <div class="tip-bar" role="progressbar" :aria-valuenow="uploadProgress" aria-valuemin="0"
+              aria-valuemax="100"><i :style="{ width: `${uploadProgress}%` }"></i></div>
+            <div class="tip-meta">
+              <span>{{ formatFileSize(uploadBytes) }} / {{ formatFileSize(uploadTotalBytes) }}</span>
+              <span>{{ t('finder.transfer.speed') }} {{ formatSpeed(uploadSpeed) }}</span>
+              <span>{{ t('finder.transfer.eta') }} {{ formatEta(uploadRemainingBytes, uploadSpeed) }}</span>
+            </div>
+          </template>
+
+          <div v-else-if="collecting" class="tip-note">{{ t('finder.transfer.preparing') }}</div>
+          <div v-else-if="transferQueuedCount" class="tip-note">
+            {{ t('finder.transfer.queuedCount', { n: transferQueuedCount }) }}
+          </div>
+          <div v-else-if="transferTotal" class="tip-note">
+            {{ t('finder.transfer.doneCount', { done: transferDone, total: transferTotal }) }}
+          </div>
+          <div v-else class="tip-note">{{ t('finder.transfer.idle') }}</div>
+
+          <div v-if="transferFailedItems.length" class="tip-fail-list">
+            <div class="tip-section-title">{{ t('finder.transfer.failedTitle') }}</div>
+            <div v-for="item in transferFailedItems" :key="item.id" class="tip-fail-row">
+              <span class="tip-fail-name" :title="item.name">{{ item.name }}</span>
+              <span class="tip-fail-reason" :title="item.error">{{ item.error }}</span>
+            </div>
+          </div>
+
+          <div v-if="transferFailedItems.length || transferTotal" class="tip-actions">
+            <button
+              v-if="(transferFailedItems.length || retryingTransfers) && (!transferBusy || retryingTransfers)"
+              class="tip-action" @click="retryTransfers" :disabled="retryingTransfers"
+              :aria-busy="retryingTransfers">
+              <Spinner v-if="retryingTransfers" :size="10" :thicknesses="2" inherit-color />
+              {{ retryingTransfers ? t('finder.transfer.retrying') : t('finder.transfer.retry') }}
+            </button>
+            <button v-if="transferTotal && !transferBusy" class="tip-action" @click="clearTransfers">
+              {{ t('finder.transfer.clearShort') }}
+            </button>
+          </div>
+        </div>
+      </Tooltip>
+
+      <Tooltip :visible="downloadTipVisible" :x="downloadTipX" :y="downloadTipY"
+        @enter="keepDownloadTip" @leave="scheduleCloseDownloadTip">
+        <div id="download-transfer-tip" class="tip-body">
+          <div class="tip-head">
+            <span class="tip-title">{{ t('finder.transfer.downloadTitle') }}</span>
+            <span v-if="isDownloading" class="tip-count">{{ downloadProgress }}%</span>
+          </div>
+
+          <template v-if="isDownloading">
+            <div class="tip-file" :title="downloadDisplayName">{{ downloadDisplayName }}</div>
+            <div class="tip-progress-line">
+              <span>{{ t('finder.transfer.progress') }}</span><b>{{ downloadProgress }}%</b>
+            </div>
+            <div class="tip-bar" role="progressbar" :aria-valuenow="downloadProgress" aria-valuemin="0"
+              aria-valuemax="100"><i :style="{ width: `${downloadProgress}%` }"></i></div>
+            <div class="tip-meta">
+              <span>{{ formatFileSize(downloadBytes) }} / {{ formatFileSize(downloadTotalBytes) }}</span>
+              <span>{{ t('finder.transfer.speed') }} {{ formatSpeed(downloadSpeed) }}</span>
+              <span>{{ t('finder.transfer.eta') }} {{ formatEta(downloadRemainingBytes, downloadSpeed) }}</span>
+            </div>
+            <div class="tip-note">{{ t('finder.transfer.downloadNote') }}</div>
+          </template>
+
+          <div v-else-if="selectedFile?.is_dir" class="tip-note">{{ t('finder.transfer.folderNoDownload') }}</div>
+          <div v-else-if="selectedFile" class="tip-note">
+            {{ t('finder.transfer.downloadReady', { name: selectedFile.filename }) }}
+          </div>
+          <div v-else class="tip-note">{{ t('finder.transfer.downloadIdle') }}</div>
+        </div>
+      </Tooltip>
+
       <Transition name="finder-dialog">
       <div v-if="showCreateFolderDialog" class="dialog-overlay">
         <Transition name="finder-dialog-content" appear>
         <div class="dialog">
           <div class="dialog-header">
             {{ t("finder.actions.newDir") }}
-            <button class="small-button close-btn" @click="showCreateFolderDialog = false">×</button>
+            <button class="small-button close-btn" :disabled="creatingFolder"
+              @click="showCreateFolderDialog = false">×</button>
           </div>
           <div class="dialog-body">
             <input v-model="newFolderName" type="text" :placeholder="t('finder.newDirPlaceholder')"
-              @keyup.enter="confirmCreateFolder" />
+              :disabled="creatingFolder" @keyup.enter="confirmCreateFolder" />
           </div>
           <div class="dialog-footer">
-            <button @click="showCreateFolderDialog = false">{{ t("finder.cancle") }}</button>
-            <button class="sucess" @click="confirmCreateFolder" :disabled="!newFolderName">{{ t("finder.ok") }}</button>
+            <button :disabled="creatingFolder" @click="showCreateFolderDialog = false">{{ t("finder.cancle") }}</button>
+            <button class="sucess" @click="confirmCreateFolder"
+              :disabled="!newFolderName || creatingFolder" :aria-busy="creatingFolder">
+              <Spinner v-if="creatingFolder" :size="12" :thicknesses="2" inherit-color />
+              <span>{{ creatingFolder ? t("finder.creatingDir") : t("finder.ok") }}</span>
+            </button>
           </div>
         </div>
         </Transition>
@@ -205,6 +273,8 @@ import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import CirclePercent from '@/components/CirclePercent.vue'
 import ContextMenu from '@/components/ContextMenu.vue'
+import Spinner from '@/components/Spinner.vue'
+import Tooltip from '@/components/Tooltip.vue'
 import { useSFTP } from '@/composables/useSFTP'
 import { useConfirm } from '@/composables/useConfirm'
 import { collectDroppedFiles, type DropSource } from '@/composables/dropEntries'
@@ -219,19 +289,24 @@ const { t } = useI18n()
 
 const {
   currentPath, files, loading, loaded, loadError, uploadProgress, downloadProgress,
+  uploadBytes, uploadSize, uploadSpeed,
+  downloadName, downloadBytes, downloadSize, downloadSpeed,
   status, list, upload, download, mkdir, del, retry, close,
 } = useSFTP(props.node)
 
 const selectedFile = ref<SFTPFile | null>(null)
 const showCreateFolderDialog = ref(false)
 const newFolderName = ref('')
+const creatingFolder = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const isDownloading = ref(false)
+const isDeleting = ref(false)
 
 // 拖入内容统一走上传队列：与「选择文件」共用同一条串行流水线、
 // 同一套失败隔离与 .part 续传，不再维护两份上传代码。
 const {
-  rows: transferRows, busy: transferBusy, activeName: transferActive,
+  busy: transferBusy, activeItem: transferActiveItem,
+  queuedItems: transferQueuedItems, failedItems: transferFailedItems,
   doneCount: transferDone, failedCount: transferFailed, totalCount: transferTotal,
   accept: acceptUploads, retryFailed: retryFailedUploads, clear: clearTransfers, dispose: disposeUploads,
 } = useUploadQueue({ upload, mkdir, progress: uploadProgress })
@@ -242,6 +317,92 @@ const dragOver = ref(false)
 const collecting = ref(false)
 const isUploading = computed(() => transferBusy.value || collecting.value)
 let dragDepth = 0
+
+const transferQueuedCount = computed(() => transferQueuedItems.value.length)
+const uploadTotalBytes = computed(() => uploadSize.value || transferActiveItem.value?.size || 0)
+const uploadRemainingBytes = computed(() => Math.max(0, uploadTotalBytes.value - uploadBytes.value))
+const retryingTransfers = ref(false)
+
+const downloadDisplayName = computed(() => {
+  if (isDownloading.value && downloadName.value && downloadName.value !== 'download') return downloadName.value
+  return selectedFile.value?.filename ?? ''
+})
+const downloadTotalBytes = computed(() => downloadSize.value || selectedFile.value?.size || 0)
+const downloadRemainingBytes = computed(() => Math.max(0, downloadTotalBytes.value - downloadBytes.value))
+
+// Tooltip 用 fixed 坐标，锚点是图标按钮的中心/底边；贴边时由 Tooltip 自己收进视口。
+const uploadTipVisible = ref(false)
+const downloadTipVisible = ref(false)
+const uploadTipX = ref(0)
+const uploadTipY = ref(0)
+const downloadTipX = ref(0)
+const downloadTipY = ref(0)
+let uploadTipTimer: ReturnType<typeof setTimeout> | null = null
+let downloadTipTimer: ReturnType<typeof setTimeout> | null = null
+
+function anchorOf(event: Event): { x: number; y: number } {
+  const el = event.currentTarget as HTMLElement | null
+  const rect = el?.getBoundingClientRect()
+  return rect ? { x: rect.left + rect.width / 2, y: rect.bottom } : { x: 0, y: 0 }
+}
+
+function clearTipTimer(kind: 'upload' | 'download'): void {
+  const timer = kind === 'upload' ? uploadTipTimer : downloadTipTimer
+  if (timer) clearTimeout(timer)
+  if (kind === 'upload') uploadTipTimer = null
+  else downloadTipTimer = null
+}
+
+function openUploadTip(event: Event): void {
+  clearTipTimer('upload')
+  const anchor = anchorOf(event)
+  uploadTipX.value = anchor.x
+  uploadTipY.value = anchor.y
+  uploadTipVisible.value = true
+}
+
+function scheduleCloseUploadTip(): void {
+  clearTipTimer('upload')
+  uploadTipTimer = setTimeout(() => { uploadTipVisible.value = false }, 180)
+}
+
+function keepUploadTip(): void {
+  clearTipTimer('upload')
+  uploadTipVisible.value = true
+}
+
+function openDownloadTip(event: Event): void {
+  clearTipTimer('download')
+  const anchor = anchorOf(event)
+  downloadTipX.value = anchor.x
+  downloadTipY.value = anchor.y
+  downloadTipVisible.value = true
+}
+
+function scheduleCloseDownloadTip(): void {
+  clearTipTimer('download')
+  downloadTipTimer = setTimeout(() => { downloadTipVisible.value = false }, 180)
+}
+
+function keepDownloadTip(): void {
+  clearTipTimer('download')
+  downloadTipVisible.value = true
+}
+
+// 速度/ETA 只在传输中才有意义：0 表示样本还不足半秒，用“—”避免闪烁。
+function formatSpeed(bytesPerSecond: number): string {
+  return bytesPerSecond > 0 ? `${formatFileSize(bytesPerSecond)}/s` : '—'
+}
+
+function formatEta(remainingBytes: number, bytesPerSecond: number): string {
+  if (remainingBytes <= 0) return '0s'
+  if (bytesPerSecond <= 0) return '—'
+  const seconds = Math.ceil(remainingBytes / bytesPerSecond)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  return rest ? `${minutes}m ${rest}s` : `${minutes}m`
+}
 
 // 首屏是否还在读目录：loaded=false 之前的空列表不能当成「空文件夹」。
 // 没读到且没有错误原因时一律视为加载中，避免任何中间态闪出空目录。
@@ -398,9 +559,9 @@ const openRootMenu = (event: MouseEvent): void => {
     x: event.clientX,
     y: event.clientY,
     items: [
-      { label: t('finder.menu.refresh'), action: () => { void refresh() }, disabled: loading.value },
-      { label: t('finder.menu.newFolder'), action: createFolder, disabled: !directoryReady.value || isUploading.value },
-      { label: t('finder.menu.upload'), action: uploadFile, disabled: isUploading.value || !directoryReady.value },
+      { label: t('finder.menu.refresh'), action: () => { void refresh() }, disabled: loading.value || isDeleting.value },
+      { label: t('finder.menu.newFolder'), action: createFolder, disabled: !directoryReady.value || isUploading.value || isDeleting.value },
+      { label: t('finder.menu.upload'), action: uploadFile, disabled: isUploading.value || isDeleting.value || !directoryReady.value },
     ],
   }
 }
@@ -409,7 +570,7 @@ const openRootMenu = (event: MouseEvent): void => {
 const openFileMenu = (event: MouseEvent, file: SFTPFile): void => {
   event.preventDefault()
   selectFile(file)
-  const busy = isUploading.value || isDownloading.value
+  const busy = isUploading.value || isDownloading.value || isDeleting.value
   // 右键那一刻就把完整路径定死：菜单开着时目录若被重连/刷新换掉，动作也不能打偏。
   const fullPath = getFullPath(file.filename)
   const items: FinderMenuItem[] = []
@@ -467,25 +628,28 @@ function legacyCopy(text: string): boolean {
 }
 
 const createFolder = () => {
-  if (!directoryReady.value) return
+  if (!directoryReady.value || isDeleting.value) return
   showCreateFolderDialog.value = true
   newFolderName.value = ''
 }
 
 const confirmCreateFolder = async () => {
-  if (!newFolderName.value) return
+  if (!newFolderName.value || creatingFolder.value) return
   const path = getFullPath(newFolderName.value)
+  creatingFolder.value = true
   try {
     await mkdir(path)
     showCreateFolderDialog.value = false
     await refresh()
   } catch (e) {
     handleError(String(e))
+  } finally {
+    creatingFolder.value = false
   }
 }
 
 const uploadFile = (): void => {
-  if (isUploading.value || !directoryReady.value) return
+  if (isUploading.value || isDeleting.value || !directoryReady.value) return
   fileInput.value?.click()
 }
 
@@ -499,14 +663,19 @@ const reportUpload = (result: UploadBatchResult): void => {
   handleMsg(t('finder.uploaded'))
 }
 
-/** retryTransfers 重试失败项：权限改好了、磁盘腾出来了，不必重新拖一遍。 */
+/** retryTransfers 重试失败项：权限改好了、磁盘腾出来了，不必重新拖一遍。
+ *  重试是一批文件，不是瞬时动作：按钮要有一个覆盖整批的忙碌态。 */
 const retryTransfers = async (): Promise<void> => {
+  if (retryingTransfers.value) return
+  retryingTransfers.value = true
   try {
     const summary = await retryFailedUploads()
     await refresh()
     reportUpload(summary)
   } catch (e) {
     handleError(String(e))
+  } finally {
+    retryingTransfers.value = false
   }
 }
 
@@ -628,7 +797,7 @@ const downloadFile = async (file: SFTPFile, fullPath = getFullPath(file.filename
 }
 
 const downloadSelected = (): void => {
-  if (!selectedFile.value) return
+  if (!selectedFile.value || isDeleting.value) return
   void downloadFile(selectedFile.value)
 }
 
@@ -636,19 +805,23 @@ const { confirm } = useConfirm()
 
 /** deleteFile 删除单个文件/目录；确认框带名字，删错了也看得见删的是谁。 */
 const deleteFile = async (file: SFTPFile, fullPath = getFullPath(file.filename)): Promise<void> => {
+  if (isDeleting.value) return
   if (await confirm(`${t("finder.deleteConfire")}\n${file.filename}`)) {
+    isDeleting.value = true
     try {
       await del(fullPath)
       if (selectedFile.value?.filename === file.filename) selectedFile.value = null
       await refresh()
     } catch (e) {
       handleError(String(e))
+    } finally {
+      isDeleting.value = false
     }
   }
 }
 
 const deleteSelected = (): void => {
-  if (!selectedFile.value) return
+  if (!selectedFile.value || isDeleting.value) return
   void deleteFile(selectedFile.value)
 }
 
@@ -674,6 +847,8 @@ const currentPathParts = computed(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('dragover', blockWindowFileDrop)
   window.removeEventListener('drop', blockWindowFileDrop)
+  clearTipTimer('upload')
+  clearTipTimer('download')
   disposeUploads()
   close()
 })
@@ -694,76 +869,124 @@ onBeforeUnmount(() => {
   cursor: progress;
 }
 
-/* ===== 上传队列 ===== */
+/* ===== 传输 Tooltip ===== */
 
-.transfer-panel {
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--color-border);
-  background-color: var(--color-panel-bg);
-  font-size: 0.75rem;
+.tip-anchor {
+  display: inline-flex;
+  position: relative;
 }
 
-.transfer-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.3rem 0.75rem;
-  color: var(--color-font-2);
+.tip-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 0.85rem;
+  height: 0.85rem;
+  padding: 0 2px;
+  box-sizing: border-box;
+  border: 1px solid var(--color-panel-bg);
+  background-color: var(--color-red);
+  color: #fff;
+  font-size: 0.58rem;
+  line-height: 0.75rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
-.transfer-title b {
-  color: var(--color-font-1);
-  font-weight: 600;
-}
-
-.transfer-failed-count {
-  margin-left: 0.35rem;
-  color: var(--color-red);
-}
-
-.transfer-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
+.tip-body {
   min-width: 0;
 }
 
-.transfer-active {
-  max-width: 12rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--color-font-3);
-}
-
-.transfer-actions .small-button {
-  padding: 0 0.3rem;
-  line-height: 1;
-}
-
-.transfer-rows {
-  max-height: 7.5rem;
-  overflow-y: auto;
-  padding: 0 0.75rem 0.35rem;
-}
-
-.transfer-row {
-  padding: 0.2rem 0;
-}
-
-.transfer-row.failed .transfer-state {
-  color: var(--color-red);
-}
-
-.transfer-line {
+.tip-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   gap: 0.75rem;
 }
 
-.transfer-name {
+.tip-title {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.tip-count {
+  flex-shrink: 0;
+  color: var(--color-font-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.tip-file {
+  margin-top: 0.4rem;
+  color: var(--color-font-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tip-progress-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.45rem;
+  color: var(--color-font-2);
+}
+
+.tip-progress-line b {
+  color: var(--color-accent);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.tip-bar {
+  height: 2px;
+  margin-top: 0.2rem;
+  overflow: hidden;
+  background-color: var(--color-border-subtle);
+}
+
+.tip-bar i {
+  display: block;
+  height: 100%;
+  background-color: var(--color-accent);
+  transition: width 0.15s linear;
+}
+
+.tip-meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.15rem 0.6rem;
+  margin-top: 0.45rem;
+  color: var(--color-font-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.tip-note {
+  margin-top: 0.45rem;
+  color: var(--color-font-2);
+}
+
+.tip-fail-list {
+  max-height: 5.5rem;
+  margin-top: 0.55rem;
+  padding-top: 0.4rem;
+  border-top: 1px solid var(--color-border);
+  overflow-y: auto;
+}
+
+.tip-section-title {
+  margin-bottom: 0.2rem;
+  color: var(--color-red);
+  font-weight: 600;
+}
+
+.tip-fail-row {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.1rem 0;
+}
+
+.tip-fail-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -772,26 +995,42 @@ onBeforeUnmount(() => {
   color: var(--color-font-1);
 }
 
-.transfer-state {
-  flex-shrink: 0;
+.tip-fail-reason {
   max-width: 55%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--color-font-2);
+  color: var(--color-red);
+  font-size: 0.7rem;
 }
 
-.transfer-bar {
-  height: 2px;
-  margin-top: 0.15rem;
-  background-color: var(--color-border-subtle);
+.tip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.55rem;
 }
 
-.transfer-bar i {
-  display: block;
-  height: 100%;
-  background-color: var(--color-accent);
-  transition: width 0.15s linear;
+.tip-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.18rem 0.45rem;
+  border: 1px solid var(--color-border);
+  background-color: transparent;
+  color: var(--color-font-1);
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+
+.tip-action:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.tip-action:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
 }
 
 /* ===== 拖入落点 ===== */
@@ -897,6 +1136,7 @@ onBeforeUnmount(() => {
 
 .actions button {
   flex-shrink: 0;
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -908,6 +1148,13 @@ onBeforeUnmount(() => {
 .actions button:disabled {
   cursor: not-allowed;
   opacity: 0.5;
+}
+
+/* 传输中按钮虽然不可再点，但进度环本身必须是清楚的，不能被 disabled 的透明度压暗 */
+.actions button.uploading:disabled,
+.actions button.downloading:disabled {
+  opacity: 1;
+  cursor: progress;
 }
 
 .actions button svg {
@@ -1158,6 +1405,12 @@ onBeforeUnmount(() => {
   padding: 0.35rem 0.75rem;
   border-radius: 0;
   cursor: pointer;
+}
+
+.dialog-footer .sucess {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
 }
 
 /* 新建文件夹对话框遮罩淡入淡出 */

@@ -407,6 +407,8 @@ describe('createHub：输入窗口（发送方向流控）', () => {
 
     sock.reply({ type: 'ack', data: { chan: 1, bytes: 4 } })
     await expect(p).resolves.toBeUndefined()
+    // 文件管理的上传进度读取的是这个响应式累计值，而不是 waitAck 的放行信号
+    expect(channel.ackedBytes.value).toBe(4)
     expect(rec.onNotify).not.toHaveBeenCalled() // ack 是枢纽自己的账，不打扰业务
   })
 

@@ -13,6 +13,13 @@ const mockLoaded = ref(true)
 const mockLoadError = ref<string | null>(null)
 const mockUploadProgress = ref(0)
 const mockDownloadProgress = ref(0)
+const mockUploadBytes = ref(0)
+const mockUploadSize = ref(0)
+const mockUploadSpeed = ref(0)
+const mockDownloadName = ref('download')
+const mockDownloadBytes = ref(0)
+const mockDownloadSize = ref(0)
+const mockDownloadSpeed = ref(0)
 const mockStatus = ref<ConnectionStatus>('connected')
 const mockList = vi.fn(() => Promise.resolve())
 const mockUpload = vi.fn((_dir: string, _file: File, _options?: { retries?: number }) => Promise.resolve())
@@ -31,6 +38,13 @@ vi.mock('@/composables/useSFTP', () => ({
     loadError: mockLoadError,
     uploadProgress: mockUploadProgress,
     downloadProgress: mockDownloadProgress,
+    uploadBytes: mockUploadBytes,
+    uploadSize: mockUploadSize,
+    uploadSpeed: mockUploadSpeed,
+    downloadName: mockDownloadName,
+    downloadBytes: mockDownloadBytes,
+    downloadSize: mockDownloadSize,
+    downloadSpeed: mockDownloadSpeed,
     status: mockStatus,
     list: mockList,
     upload: mockUpload,
@@ -60,6 +74,14 @@ vi.mock('@/components/CirclePercent.vue', () => ({
   },
 }))
 
+vi.mock('@/components/Tooltip.vue', () => ({
+  default: {
+    name: 'Tooltip',
+    props: ['visible', 'x', 'y', 'width'],
+    template: '<div v-if="visible" class="ui-tooltip"><slot /></div>',
+  },
+}))
+
 const node: ApiNode = {
   name: 'n1',
   host: '1.2.3.4',
@@ -83,6 +105,13 @@ describe('Finder', () => {
     mockLoadError.value = null
     mockUploadProgress.value = 0
     mockDownloadProgress.value = 0
+    mockUploadBytes.value = 0
+    mockUploadSize.value = 0
+    mockUploadSpeed.value = 0
+    mockDownloadName.value = 'download'
+    mockDownloadBytes.value = 0
+    mockDownloadSize.value = 0
+    mockDownloadSpeed.value = 0
     mockStatus.value = 'connected'
     mockList.mockResolvedValue(undefined)
   })
@@ -330,14 +359,15 @@ describe('Finder', () => {
       expect(mockUpload.mock.calls[0][1]).toMatchObject({ name: 'a.txt', size: 1 })
       expect(mockUpload.mock.calls[0][2]).toEqual({ retries: 1 })
       expect(wrapper.find('.drop-overlay').exists()).toBe(false)
-      // 全部成功的队列自动收起，结果由通知交代；失败的才留在面板里
+      // 传输面板已移除：文件列表不再被上传进度侵占，进度只在悬停图标时出现
       expect(wrapper.find('.transfer-panel').exists()).toBe(false)
+      expect(wrapper.find('.ui-tooltip').exists()).toBe(false)
       expect(mockList).toHaveBeenCalledWith('/foo')
 
       wrapper.unmount()
     })
 
-    it('单个文件上传失败时留在面板里，并显示失败原因', async () => {
+    it('单个文件上传失败时在悬停提示里显示失败原因与重试入口', async () => {
       mockCurrentPath.value = '/foo'
       mockUpload.mockRejectedValueOnce(new Error('权限不足'))
       const wrapper = mountFinder()
@@ -352,13 +382,81 @@ describe('Finder', () => {
       })
       await flushPromises()
 
-      const panel = wrapper.find('.transfer-panel')
-      expect(panel.exists()).toBe(true)
-      expect(panel.text()).toContain('a.txt')
-      expect(panel.text()).toContain('权限不足')
-      // 失败项可以手动重试，不必重新拖一遍
-      expect(panel.text()).toContain('finder.transfer.retry')
+      expect(wrapper.find('.transfer-panel').exists()).toBe(false)
+      await wrapper.find('.upload-tip-anchor').trigger('mouseenter')
+      await nextTick()
 
+      const tip = wrapper.find('.ui-tooltip')
+      expect(tip.exists()).toBe(true)
+      expect(tip.text()).toContain('a.txt')
+      expect(tip.text()).toContain('权限不足')
+      // 失败项可以手动重试，不必重新拖一遍
+      expect(tip.text()).toContain('finder.transfer.retry')
+
+      wrapper.unmount()
+    })
+
+    it('重试失败项时按钮显示忙碌态，直到整批重试结束', async () => {
+      mockCurrentPath.value = '/foo'
+      mockUpload.mockRejectedValueOnce(new Error('权限不足'))
+      let release!: () => void
+      mockUpload.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve }))
+      const wrapper = mountFinder()
+      await nextTick()
+
+      await wrapper.find('.file-manager').trigger('drop', {
+        dataTransfer: {
+          types: ['Files'],
+          files: [new File(['x'], 'a.txt', { lastModified: 3 })],
+          items: [],
+        },
+      })
+      await flushPromises()
+      await wrapper.find('.upload-tip-anchor').trigger('mouseenter')
+      await nextTick()
+
+      await wrapper.find('.tip-action').trigger('click')
+      await nextTick()
+      expect(wrapper.find('.tip-action').text()).toContain('finder.transfer.retrying')
+      expect(wrapper.find('.tip-action').attributes('aria-busy')).toBe('true')
+
+      release()
+      await flushPromises()
+      wrapper.unmount()
+    })
+
+    it('上传中悬停上传图标显示实时字节进度，而不是只显示百分比', async () => {
+      mockCurrentPath.value = '/foo'
+      let release!: () => void
+      mockUpload.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve }))
+      const wrapper = mountFinder()
+      await nextTick()
+
+      await wrapper.find('.file-manager').trigger('drop', {
+        dataTransfer: {
+          types: ['Files'],
+          files: [new File([new Uint8Array(10)], 'a.bin', { lastModified: 3 })],
+          items: [],
+        },
+      })
+      await flushPromises()
+
+      mockUploadProgress.value = 40
+      mockUploadBytes.value = 4
+      mockUploadSize.value = 10
+      mockUploadSpeed.value = 1024
+      await nextTick()
+
+      await wrapper.find('.upload-tip-anchor').trigger('mouseenter')
+      await nextTick()
+      const tip = wrapper.find('.ui-tooltip')
+      expect(tip.exists()).toBe(true)
+      expect(tip.text()).toContain('40%')
+      expect(tip.text()).toContain('4 B / 10 B')
+      expect(tip.text()).toContain('finder.transfer.speed')
+
+      release()
+      await flushPromises()
       wrapper.unmount()
     })
 

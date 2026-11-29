@@ -3,6 +3,7 @@
 
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
+import { detectBrowserLanguage, type AppLanguage } from '@/locale'
 
 export type ThemeName = 'nord' | 'nord-light' | 'github-dark' | 'github-light'
 
@@ -45,7 +46,7 @@ export function waitForTerminalFont(family: string, size: number): Promise<void>
 
 export interface Settings {
   theme: ThemeName
-  language: 'zh' | 'en'
+  language: AppLanguage
   terminalFontSize: number
   terminalFontFamily: string
 }
@@ -54,19 +55,29 @@ const STORAGE_KEY = 'managi-settings'
 
 const defaults: Settings = {
   theme: 'nord',
-  language: 'zh',
+  // 新用户跟随浏览器：只有中文环境默认中文，其他语言默认英文
+  language: detectBrowserLanguage(),
   terminalFontSize: 14,
   terminalFontFamily: TERMINAL_FONT_OPTIONS[0].fontFamily,
 }
 
 function loadSettings(): Settings {
-  const raw = localStorage.getItem(STORAGE_KEY)
+  let raw: string | null = null
+  try {
+    raw = localStorage.getItem(STORAGE_KEY)
+  } catch {
+    // 隐私模式/存储被禁：仍给一份可用默认值，不让设置页直接崩
+    return { ...defaults }
+  }
   if (!raw) return { ...defaults }
   try {
     const parsed = JSON.parse(raw) as Partial<Settings>
     const merged = { ...defaults, ...parsed }
     if (!isValidTheme(merged.theme)) {
       merged.theme = defaults.theme
+    }
+    if (merged.language !== 'zh' && merged.language !== 'en') {
+      merged.language = defaults.language
     }
     // 旧版本存下的自定义字体串不在清单里，归到默认值，否则设置页的下拉会是空白
     if (!isTerminalFontFamily(merged.terminalFontFamily)) {
@@ -86,7 +97,7 @@ export const useSettingsStore = defineStore('settings', () => {
     applyTheme(theme)
   }
 
-  function setLanguage(language: 'zh' | 'en'): void {
+  function setLanguage(language: AppLanguage): void {
     settings.value.language = language
   }
 
@@ -123,7 +134,11 @@ export const useSettingsStore = defineStore('settings', () => {
   watch(
     settings,
     (val) => {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(val))
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(val))
+      } catch {
+        // 存储不可用时设置仍在本页生效，只是不跨刷新保留
+      }
     },
     { deep: true },
   )

@@ -100,6 +100,7 @@ import { useNodesStore } from '@/stores/nodesStore';
 import { useShortcutsStore } from '@/stores/shortcutsStore';
 import { handleError, handleMsg } from "@/helper";
 import { useConfirm } from '@/composables/useConfirm';
+import { usePrompt } from '@/composables/usePrompt';
 import { useBatchExec, type ExecRow } from '@/composables/useBatchExec';
 import IconSave from '@/components/icons/IconSave.vue';
 
@@ -132,23 +133,40 @@ const startAddShortcut = () => {
 };
 
 const confirmAddShortcut = () => {
-  if (newShortcutLabel.value && command.value) {
-    shortcutsStore.add({ label: newShortcutLabel.value, cmd: command.value });
-    newShortcutLabel.value = '';
-    showAddShortcutModal.value = false;
-  } else {
+  const label = newShortcutLabel.value.trim()
+  if (!label || !command.value) {
     handleError(t("cmdPanel.shortcutNameRequired"));
+    return
   }
+  if (shortcutsStore.shortcuts.some((shortcut) => shortcut.label === label)) {
+    handleError(t("cmdPanel.shortcutNameExists"));
+    return
+  }
+  shortcutsStore.add({ label, cmd: command.value });
+  newShortcutLabel.value = '';
+  showAddShortcutModal.value = false;
 };
 
-const handleRenameShortcut = (index: number) => {
+const handleRenameShortcut = async (index: number) => {
   const item = shortcutsStore.shortcuts[index]
   if (!item) return
-  const name = window.prompt(t('cmdPanel.renameShortcut'), item.label)
-  if (name) shortcutsStore.rename(index, name.trim())
+  const name = await prompt({
+    title: t('cmdPanel.rename'),
+    message: t('cmdPanel.renameShortcutHint'),
+    initialValue: item.label,
+    confirmText: t('common.confirm'),
+    cancelText: t('common.cancel'),
+    maxLength: 64,
+    validate: (value) => value !== item.label
+      && shortcutsStore.shortcuts.some((shortcut, i) => i !== index && shortcut.label === value)
+      ? t('cmdPanel.shortcutNameExists')
+      : null,
+  })
+  if (name && name !== item.label) shortcutsStore.rename(index, name)
 }
 
 const { confirm } = useConfirm()
+const { prompt } = usePrompt()
 
 const handleDeleteShortcut = async (index: number) => {
   if (await confirm(t('cmdPanel.shortcutDeleteConfirm'))) {

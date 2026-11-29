@@ -24,9 +24,13 @@ Then add a host on the left (address, port, username, password or private key) a
 
 Files and folders can be dragged straight into the current remote directory. Each item gets its own progress row; one failure doesn't stop the rest, and a dropped link is retried once from the remote `.part` offset.
 
-## WebDAV backup
+## Config backup and WebDAV
 
-Under Settings → Data there are **WebDAV Config Export / WebDAV Config Import**. The first click asks for the server URL, username and password, and saves them only after a successful connectivity test. Credentials live in this browser's `localStorage`; they are never written into or exported with the config. Once configured, an extra **Sign out WebDAV** button clears the local credentials. Backups always go to `<server>/managi/config.json` and overwrite the previous copy.
+Under Settings → Data there are **Back Up Config / Import Config / Back Up to WebDAV / Import WebDAV Config**. Local backups download a JSON file. Every import asks for confirmation first and offers to download the current config; choosing “Back up current config, then import” performs the backup automatically before continuing.
+
+The first WebDAV click asks for the server URL, username and password, and saves them only after a successful connectivity test. Credentials live in this browser's `localStorage`; they are never written into or exported with the config. Once configured, an extra **Sign out of WebDAV** button clears the local credentials. Backups always go to `<server>/managi/config.json` and overwrite the previous copy.
+
+The UI language follows the browser by default: Chinese locales get Chinese, everything else gets English. It can still be changed manually in Settings.
 
 ## Now change that password
 

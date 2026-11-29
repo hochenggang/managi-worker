@@ -54,6 +54,7 @@ function makeHub(maxChannels = 16): FakeHub {
       const state = ref<ChannelState>('open')
       return {
         state,
+        ackedBytes: ref(0),
         request: <T,>() => Promise.resolve({} as T),
         notify: () => true,
         frame: () => true,

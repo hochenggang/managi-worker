@@ -42,6 +42,15 @@ export function useSFTP(node: ApiNode) {
   const loadError = ref<string | null>(null)
   const uploadProgress = ref(0)
   const downloadProgress = ref(0)
+  // 进度详情的可观察状态：百分比只是概览，Tooltip 需要字节、速度与起点。
+  const uploadBytes = ref(0)
+  const uploadSize = ref(0)
+  const uploadSpeed = ref(0)
+  const downloadBytes = ref(0)
+  const downloadSize = ref(0)
+  const downloadStartedAt = ref(0)
+  const downloadSpeed = ref(0)
+  const downloadName = ref('download')
 
   const hub = useWSHub()
   // 一路通道同时只跑一路字节流（上传或下载）：交错两路只会得到内容错乱的文件，
@@ -53,7 +62,11 @@ export function useSFTP(node: ApiNode) {
   let chunks: Uint8Array[] = []
   let received = 0
   let expectedTotal = 0
-  let downloadName = 'download'
+  // 上传进度以服务端 ack 为准：ack 是「这一片已经写进 SFTP 句柄」的确认，
+  // 比 frame() 返回只能说明“交给浏览器发送缓冲区”更接近真实落盘。
+  let uploadOffset = 0
+  let uploadAckBase = 0
+  let uploadAttemptStartedAt = 0
   let openedOnce = false
   let hostKeyWarned = false
   /** 服务端报的起始目录：首屏读取失败后重试要回到它，而不是猜一个 '/'。 */
@@ -89,17 +102,24 @@ export function useSFTP(node: ApiNode) {
         }
         chunks.push(payload)
         received += payload.byteLength
+        downloadBytes.value = received
         downloadProgress.value = percent(received, expectedTotal)
+        downloadSpeed.value = averageRate(received, downloadStartedAt.value)
       }
       if (!end) return
+      // 数据已经全部收进内存：这一步只代表“接收完成”，浏览器保存是紧接着的异步动作。
+      if (expectedTotal > 0) received = Math.max(received, expectedTotal)
+      downloadBytes.value = received
       downloadProgress.value = 100
-      triggerDownload(new Blob(chunks as BlobPart[]), downloadName)
+      downloadSpeed.value = averageRate(received, downloadStartedAt.value)
+      triggerDownload(new Blob(chunks as BlobPart[]), downloadName.value)
       settleStream(null)
       resetDownload()
     },
     onNotify: (type, data) => {
       if (type === 'upload_end') {
         uploadProgress.value = 100
+        if (uploadSize.value > 0) uploadBytes.value = uploadSize.value
         settleStream(null)
         return
       }
@@ -119,6 +139,17 @@ export function useSFTP(node: ApiNode) {
         }
       }
     },
+  })
+
+  // 上传进度跟着服务端 ack 走。ack 是累计值，且重连后从 0 重新计，
+  // 所以每次 uploadOnce 都记录本轮基线；续传偏移单独加回，进度不会因为 .part 归零。
+  const stopAckWatch = watch(channel.ackedBytes, (acked) => {
+    if (!stream || stream.kind !== 'upload' || uploadSize.value <= 0) return
+    const acknowledged = Math.max(0, acked - uploadAckBase)
+    const done = Math.min(uploadSize.value, uploadOffset + acknowledged)
+    uploadBytes.value = done
+    uploadProgress.value = percent(done, uploadSize.value)
+    uploadSpeed.value = averageRate(acknowledged, uploadAttemptStartedAt)
   })
 
   // 断线/通道重开：在途传输判失败。服务端保留了 .part，重连后重发同一文件即从续传点继续。
@@ -178,8 +209,12 @@ export function useSFTP(node: ApiNode) {
     chunks = []
     received = 0
     expectedTotal = 0
-    downloadName = 'download'
+    downloadName.value = 'download'
     downloadProgress.value = 0
+    downloadBytes.value = 0
+    downloadSize.value = 0
+    downloadStartedAt.value = 0
+    downloadSpeed.value = 0
   }
 
   function failDownload(message: string): void {
@@ -239,6 +274,11 @@ export function useSFTP(node: ApiNode) {
       throw new Error(`文件 ${formatSize(file.size)}，超过上传上限 ${MAX_FILE_BYTES / 1024 / 1024}MB`)
     }
     const retries = Math.max(0, Math.floor(options.retries ?? 0))
+    // 初始化本次统计；单次尝试的 ack 基线在 uploadOnce 里另记。
+    uploadSize.value = file.size
+    uploadBytes.value = 0
+    uploadProgress.value = 0
+    uploadSpeed.value = 0
     let lastError: Error | null = null
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (attempt > 0) {
@@ -271,6 +311,12 @@ export function useSFTP(node: ApiNode) {
       // 切片大小由服务端定（同时是它的单帧上限），客户端不自作主张
       const chunkSize = init?.chunk_size ?? 0
       if (!(chunkSize > 0)) throw new Error(`upload: 服务端给出非法切片大小 ${chunkSize}`)
+      // offset 是服务端旧 .part 已落盘的字节；ack 只统计本轮新发出去的帧。
+      uploadOffset = Math.max(0, init.offset ?? 0)
+      uploadAckBase = channel.ackedBytes.value
+      uploadAttemptStartedAt = Date.now()
+      uploadBytes.value = Math.min(file.size, uploadOffset)
+      uploadProgress.value = percent(uploadBytes.value, file.size)
 
       for (let pos = init.offset ?? 0; pos < file.size; pos += chunkSize) {
         const bytes = new Uint8Array(await file.slice(pos, pos + chunkSize).arrayBuffer())
@@ -279,7 +325,6 @@ export function useSFTP(node: ApiNode) {
         // 等待期间通道被判死（如服务端积压中止）：就此收手，别对着死通道续发
         if (streamErr) throw streamErr
         if (!channel.frame(bytes)) throw new Error('连接已断开')
-        uploadProgress.value = percent(pos + bytes.byteLength, file.size)
       }
       if (!channel.frame(NO_BYTES, true)) throw new Error('连接已断开')
       await done
@@ -300,11 +345,17 @@ export function useSFTP(node: ApiNode) {
       throw new Error(`文件 ${formatSize(size)}，超过下载上限 ${MAX_FILE_BYTES / 1024 / 1024}MB`)
     }
     resetDownload()
+    // 先用列表里的 size 占位，服务端响应后再以它报的 total 为准。
+    downloadName.value = basename(remotePath)
+    downloadSize.value = size && size > 0 ? size : 0
+    downloadStartedAt.value = Date.now()
     const done = startStream('download')
     try {
       const d = await channel.request<DownloadData>('download', { path: remotePath })
-      downloadName = d?.filename || basename(remotePath)
-      expectedTotal = d?.total ?? 0
+      downloadName.value = d?.filename || basename(remotePath)
+      expectedTotal = d?.total ?? size ?? 0
+      downloadSize.value = expectedTotal
+      downloadProgress.value = percent(received, expectedTotal)
       await done
     } catch (e) {
       settleStream(toError(e))
@@ -332,6 +383,7 @@ export function useSFTP(node: ApiNode) {
   function close(): void {
     stopStateWatch()
     stopHubWatch()
+    stopAckWatch()
     settleStream(new Error('文件管理已关闭'))
     channel.close()
   }
@@ -339,6 +391,8 @@ export function useSFTP(node: ApiNode) {
   return {
     currentPath, files, loading, loaded, loadError,
     uploadProgress, downloadProgress,
+    uploadBytes, uploadSize, uploadSpeed,
+    downloadName, downloadBytes, downloadSize, downloadSpeed,
     status, list, upload, download, mkdir, del, retry, close,
   }
 }
@@ -346,6 +400,14 @@ export function useSFTP(node: ApiNode) {
 /** percent 进度百分比：封顶 100（续传点与分片边界不总是对齐），总量未知时给 0。 */
 function percent(done: number, total: number): number {
   return total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
+}
+
+/** averageRate 平均速度（字节/秒）。刚开始不足半秒时返回 0，避免 Tooltip 闪出荒谬的大数字。 */
+function averageRate(bytes: number, startedAt: number): number {
+  if (bytes <= 0 || startedAt <= 0) return 0
+  const seconds = (Date.now() - startedAt) / 1000
+  if (seconds < 0.5) return 0
+  return bytes / seconds
 }
 
 /** waitChannelOpen 等通道重连就绪；已经就绪时立即返回。

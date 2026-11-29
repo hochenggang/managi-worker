@@ -12,7 +12,7 @@ import { dirnameOf, type DroppedFile } from './dropEntries'
 
 export type TransferStatus = 'queued' | 'uploading' | 'done' | 'failed'
 
-/** 传输面板的一行：name 保留相对路径，用户能分清两个同名文件属于哪个目录。 */
+/** 上传队列的一行：name 保留相对路径，用户能分清两个同名文件属于哪个目录。 */
 export interface TransferItem {
   id: number
   name: string
@@ -22,6 +22,8 @@ export interface TransferItem {
   status: TransferStatus
   /** 0-100，仅 uploading/done 有意义。 */
   progress: number
+  /** 文件总字节数；Tooltip 显示「已传 / 总量」与 ETA 时用。 */
+  size: number
   /** 失败原因；status=failed 时必填。 */
   error: string
 }
@@ -52,8 +54,14 @@ export function useUploadQueue(options: UploadQueueOptions) {
   const doneCount = computed(() => items.value.filter((item) => item.status === 'done').length)
   const failedCount = computed(() => items.value.filter((item) => item.status === 'failed').length)
   const totalCount = computed(() => items.value.length)
+  /** 当前正在写的那一行；Tooltip 的“活动文件”与字节详情都从这里取。 */
+  const activeItem = computed(
+    () => items.value.find((item) => item.status === 'uploading') ?? null,
+  )
+  const queuedItems = computed(() => items.value.filter((item) => item.status === 'queued'))
+  const failedItems = computed(() => items.value.filter((item) => item.status === 'failed'))
 
-  /** rows 面板只显示「在跑的 + 失败的」：成功的行留在计数里，不占版面。 */
+  /** rows 是给紧凑视图用的「在跑的 + 一个排队 + 失败项」：成功的行留在计数里，不占版面。 */
   const rows = computed<TransferItem[]>(() => {
     const list = items.value
     const active = list.find((item) => item.status === 'uploading')
@@ -87,6 +95,7 @@ export function useUploadQueue(options: UploadQueueOptions) {
         file: entry.file,
         status: 'queued',
         progress: 0,
+        size: entry.file.size,
         error: '',
       })
     }
@@ -147,7 +156,7 @@ export function useUploadQueue(options: UploadQueueOptions) {
     return { total, failed: failedCount.value }
   }
 
-  /** clear 清空面板。只在没有传输时允许：跑到一半把行删掉，用户就失去了进度。 */
+  /** clear 清空队列。只在没有传输时允许：跑到一半把行删掉，用户就失去了进度。 */
   function clear(): void {
     if (busy.value) return
     items.value = []
@@ -161,6 +170,7 @@ export function useUploadQueue(options: UploadQueueOptions) {
 
   return {
     items, rows, busy, activeName,
+    activeItem, queuedItems, failedItems,
     doneCount, failedCount, totalCount,
     accept, retryFailed, clear, dispose,
   }

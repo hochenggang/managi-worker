@@ -47,6 +47,8 @@ export interface ChannelSpec {
 
 export interface Channel {
   readonly state: Ref<ChannelState>
+  /** 服务端已确认消费的累计数据字节（上传落盘进度用）；重连/重开后归零。 */
+  readonly ackedBytes: Ref<number>
   /** 一问一答：自动带上本通道的 chan；响应按 seq 匹配，超时或断线则 reject。 */
   request: <T>(type: Verb, data?: RequestData, timeoutMs?: number) => Promise<T>
   /** 不等回复的控制帧（resize 这类高频、漂一点无所谓的事）。 */
@@ -139,6 +141,8 @@ interface Binding {
   window: number
   sent: number
   acked: number
+  /** acked 的响应式镜像：文件管理据此显示服务端确认落盘的实时进度。 */
+  ackedBytes: Ref<number>
   ackWaiters: Set<AckWaiter>
 }
 
@@ -226,6 +230,7 @@ export function createHub(url = hubUrl()): Hub {
       // 等窗口的挂起者一并放行——调用方会在下一次 frame() 上拿到 false 并缓冲等待。
       b.sent = 0
       b.acked = 0
+      b.ackedBytes.value = 0
       releaseAckWaiters(b)
       if (b.state.value === 'open') b.state.value = 'opening'
     }
@@ -449,6 +454,7 @@ export function createHub(url = hubUrl()): Hub {
     const bytes = (data as AckData | undefined)?.bytes
     if (typeof bytes !== 'number' || bytes <= b.acked) return
     b.acked = bytes
+    b.ackedBytes.value = bytes
     tryAckWaiters(b)
   }
 
@@ -529,6 +535,7 @@ export function createHub(url = hubUrl()): Hub {
       b.window = resp.window && resp.window > 0 ? resp.window : FALLBACK_INPUT_WINDOW
       b.sent = 0
       b.acked = 0
+      b.ackedBytes.value = 0
       b.state.value = 'open'
       tryAckWaiters(b)
       b.spec.onOpen(resp)
@@ -562,6 +569,7 @@ export function createHub(url = hubUrl()): Hub {
       window: 0,
       sent: 0,
       acked: 0,
+      ackedBytes: ref(0),
       ackWaiters: new Set(),
     }
     bindings.add(b)
@@ -571,6 +579,7 @@ export function createHub(url = hubUrl()): Hub {
     const notReady = () => Promise.reject(new Error('通道尚未就绪'))
     return {
       state: b.state,
+      ackedBytes: b.ackedBytes,
       request: <T>(type: Verb, data?: RequestData, timeoutMs?: number): Promise<T> =>
         b.chan
           ? request<T>(type, { ...data, chan: b.chan }, timeoutMs ?? REQUEST_TIMEOUT_MS, b)

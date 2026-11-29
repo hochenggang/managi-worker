@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useSettingsStore, TERMINAL_FONT_OPTIONS, waitForTerminalFont } from '@/stores/settingsStore'
+import { detectBrowserLanguage } from '@/locale'
 
 const STORAGE_KEY = 'managi-settings'
 
@@ -35,6 +36,26 @@ describe('终端字体选项', () => {
 
   it('没有存档时使用清单第一项', () => {
     expect(useSettingsStore().settings.terminalFontFamily).toBe(TERMINAL_FONT_OPTIONS[0].fontFamily)
+  })
+})
+
+describe('界面语言默认值', () => {
+  it('旧存档没有语言字段时跟随浏览器', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ terminalFontSize: 16 }))
+    setActivePinia(createPinia())
+    expect(useSettingsStore().settings.language).toBe(detectBrowserLanguage())
+  })
+
+  it('非法语言值回退到浏览器语言', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ language: 'fr' }))
+    setActivePinia(createPinia())
+    expect(useSettingsStore().settings.language).toBe(detectBrowserLanguage())
+  })
+
+  it('用户明确保存过的语言优先', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ language: 'zh' }))
+    setActivePinia(createPinia())
+    expect(useSettingsStore().settings.language).toBe('zh')
   })
 })
 

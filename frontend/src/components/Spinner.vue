@@ -1,11 +1,11 @@
 <template>
-  <div class="loading-container" :style="{
+  <div class="loading-container" aria-hidden="true" :style="{
     'width': props.size + 'px',
     'height': props.size + 'px',
   }">
     <div class="loading-spinner" :style="{
-      'border': props.thicknesses + 'px solid var(--color-main)',
-      'border-top': props.thicknesses + 'px solid var(--color-sub)',
+      'border': props.thicknesses + 'px solid ' + (props.inheritColor ? 'currentColor' : 'var(--color-main)'),
+      'border-top': props.thicknesses + 'px solid ' + (props.inheritColor ? 'transparent' : 'var(--color-sub)'),
     }"></div>
   </div>
 </template>
@@ -19,7 +19,12 @@ const props = defineProps({
   thicknesses: {
     type: Number,
     default: 3,
-  }
+  },
+  // 放进按钮里时跟随文字颜色，避免强调色底上的 spinner 和背景融成一片
+  inheritColor: {
+    type: Boolean,
+    default: false,
+  },
 });
 </script>
 

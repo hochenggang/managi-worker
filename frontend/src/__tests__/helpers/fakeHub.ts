@@ -23,6 +23,8 @@ export interface FakeFrame {
 
 export interface FakeChannel {
   readonly state: Ref<ChannelState>
+  /** 服务端确认消费的累计字节，测试里直接改写来模拟上传落盘进度。 */
+  readonly acked: Ref<number>
   readonly spec: ChannelSpec
   readonly requests: FakeRequest[]
   readonly notifies: Array<{ type: Verb; data: RequestData }>
@@ -76,6 +78,7 @@ export function createFakeHub(link: ConnectionStatus = 'connected'): FakeHub {
     const notifies: Array<{ type: Verb; data: RequestData }> = []
     const frames: FakeFrame[] = []
     const counters = { ack: 0, close: 0 }
+    const acked = ref(0)
     let chan = 0
     // holdAcks 后的悬挂者。真实枢纽在出错/断链/摘除时无条件放行（waitAck 的注释），
     // 这里照搬同一套放行时机，让被测代码的"等窗口→复核"路径能被确定性驱动。
@@ -87,6 +90,7 @@ export function createFakeHub(link: ConnectionStatus = 'connected'): FakeHub {
 
     const fake: FakeChannel = {
       state,
+      acked,
       spec,
       requests,
       notifies,
@@ -102,12 +106,14 @@ export function createFakeHub(link: ConnectionStatus = 'connected'): FakeHub {
       },
       ready: (resp) => {
         chan = resp?.chan ?? ++chanSeq
+        acked.value = 0
         state.value = 'open'
         flushAcks() // 重开成功：与真实枢纽一致，等窗口的挂起者按新账本复核放行
         spec.onOpen({ ...resp, kind: resp?.kind ?? 'sftp', chan })
       },
       lost: () => {
         chan = 0
+        acked.value = 0
         // 链路断了，在途请求等不到回复：与真实枢纽一样立即失败，不留悬等
         for (const r of requests) r.err('连接已断开')
         flushAcks()
@@ -115,6 +121,7 @@ export function createFakeHub(link: ConnectionStatus = 'connected'): FakeHub {
       },
       fail: () => {
         chan = 0
+        acked.value = 0
         state.value = 'error'
         flushAcks()
       },
@@ -133,6 +140,7 @@ export function createFakeHub(link: ConnectionStatus = 'connected'): FakeHub {
 
     const channel: Channel = {
       state,
+      ackedBytes: acked,
       request: <T>(type: Verb, data?: RequestData): Promise<T> =>
         new Promise<T>((resolve, reject) => {
           if (!chan) {
@@ -165,6 +173,7 @@ export function createFakeHub(link: ConnectionStatus = 'connected'): FakeHub {
       close: () => {
         counters.close++
         chan = 0
+        acked.value = 0
         // 与真实枢纽一致：摘除通道时了在途请求并放行等窗口者，不留悬等 Promise（已了结的是 no-op）
         for (const r of requests) r.err('通道已关闭')
         flushAcks()

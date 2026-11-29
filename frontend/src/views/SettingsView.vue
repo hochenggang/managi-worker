@@ -33,7 +33,7 @@
           </div>
           <div class="setting-item">
             <label>{{ t('settings.appearance.language') }}</label>
-            <select v-model="settingsStore.settings.language" @change="handleLanguageChange">
+            <select v-model="settingsStore.settings.language">
               <option value="zh">中文</option>
               <option value="en">English</option>
             </select>
@@ -73,16 +73,24 @@
           <h2>{{ t('settings.data.title') }}</h2>
           <p class="setting-desc">{{ t('settings.data.desc') }}</p>
           <div class="setting-actions data-actions">
-            <button class="small-button" @click="exportConfig">{{ t('settings.data.export') }}</button>
-            <button class="small-button" @click="importConfig">{{ t('settings.data.import') }}</button>
-            <button class="small-button" :disabled="webdavBusy || webdavTesting" @click="startWebdav('export')">
-              {{ t('settings.data.webdavExport') }}
+            <button class="small-button async-button" :disabled="dataBusy" :aria-busy="backupBusy" @click="handleBackupConfig">
+              <Spinner v-if="backupBusy" :size="12" :thicknesses="2" inherit-color />
+              <span>{{ backupBusy ? t('settings.data.backuping') : t('settings.data.export') }}</span>
             </button>
-            <button class="small-button" :disabled="webdavBusy || webdavTesting" @click="startWebdav('import')">
-              {{ t('settings.data.webdavImport') }}
+            <button class="small-button async-button" :disabled="dataBusy" :aria-busy="localImportBusy" @click="startImportConfig">
+              <Spinner v-if="localImportBusy" :size="12" :thicknesses="2" inherit-color />
+              <span>{{ localImportBusy ? t('settings.data.importing') : t('settings.data.import') }}</span>
+            </button>
+            <button class="small-button async-button" :disabled="dataBusy" :aria-busy="webdavRunning === 'export'" @click="startWebdav('export')">
+              <Spinner v-if="webdavRunning === 'export'" :size="12" :thicknesses="2" inherit-color />
+              <span>{{ webdavRunning === 'export' ? t('settings.data.webdavExporting') : t('settings.data.webdavExport') }}</span>
+            </button>
+            <button class="small-button async-button" :disabled="dataBusy" :aria-busy="webdavRunning === 'import'" @click="startWebdav('import')">
+              <Spinner v-if="webdavRunning === 'import'" :size="12" :thicknesses="2" inherit-color />
+              <span>{{ webdavRunning === 'import' ? t('settings.data.webdavImporting') : t('settings.data.webdavImport') }}</span>
             </button>
             <button v-if="webdavConfigured" class="small-button danger-button"
-              :disabled="webdavBusy || webdavTesting" @click="logoutWebdav">
+              :disabled="dataBusy" @click="logoutWebdav">
               {{ t('settings.data.webdavLogout') }}
             </button>
           </div>
@@ -118,8 +126,33 @@
           <button class="small-button" :disabled="webdavTesting" @click="closeWebdavDialog">
             {{ t('settings.data.webdavCancel') }}
           </button>
-          <button class="small-button webdav-primary" :disabled="webdavTesting" @click="confirmWebdavAccount">
-            {{ webdavTesting ? t('settings.data.webdavTesting') : t('settings.data.webdavTestAndSave') }}
+          <button class="small-button webdav-primary async-button" :disabled="webdavTesting" :aria-busy="webdavTesting" @click="confirmWebdavAccount">
+            <Spinner v-if="webdavTesting" :size="12" :thicknesses="2" inherit-color />
+            <span>{{ webdavTesting ? t('settings.data.webdavTesting') : t('settings.data.webdavTestAndSave') }}</span>
+          </button>
+        </div>
+      </div>
+    </Modal>
+
+    <Modal v-if="importGuardVisible" @close="cancelImportGuard">
+      <div class="config-import-dialog">
+        <h3>{{ t('settings.data.importGuardTitle') }}</h3>
+        <p class="config-import-message">
+          {{ pendingImportSource === 'webdav'
+            ? t('settings.data.importGuardWebdav')
+            : t('settings.data.importGuardFile') }}
+        </p>
+        <p class="config-import-hint">{{ t('settings.data.importBackupHint') }}</p>
+        <div class="config-import-actions">
+          <button class="small-button" :disabled="importGuardBusy" @click="cancelImportGuard">
+            {{ t('common.cancel') }}
+          </button>
+          <button class="small-button danger-button import-direct-button" :disabled="importGuardBusy" @click="proceedImport(false)">
+            {{ t('settings.data.importWithoutBackup') }}
+          </button>
+          <button class="small-button webdav-primary async-button import-backup-button" :disabled="importGuardBusy" :aria-busy="importGuardBusy" @click="proceedImport(true)">
+            <Spinner v-if="importGuardBusy" :size="12" :thicknesses="2" inherit-color />
+            <span>{{ importGuardBusy ? t('settings.data.importBackingUp') : t('settings.data.importWithBackup') }}</span>
           </button>
         </div>
       </div>
@@ -128,9 +161,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, computed, reactive, onMounted, onUnmounted } from 'vue'
+import { ref, computed, reactive, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Modal from '@/components/Modal.vue'
+import Spinner from '@/components/Spinner.vue'
 import { useSettingsStore, TERMINAL_FONT_OPTIONS, type ThemeName, type Settings } from '@/stores/settingsStore'
 import { useNodesStore } from '@/stores/nodesStore'
 import { useShortcutsStore } from '@/stores/shortcutsStore'
@@ -144,7 +178,7 @@ import {
 import type { ApiNode, AppConfig, OldApiNode, ShortcutItem } from '@/protocol/types'
 import { oldApiNodeConvert } from '@/api'
 
-const { t, locale } = useI18n()
+const { t } = useI18n()
 const settingsStore = useSettingsStore()
 const nodesStore = useNodesStore()
 const shortcutsStore = useShortcutsStore()
@@ -156,11 +190,20 @@ const MAX_CONFIG_BYTES = 5 * 1024 * 1024
 const webdavAccount = ref<WebdavAccount | null>(loadWebdavAccount())
 const webdavDialogVisible = ref(false)
 const webdavTesting = ref(false)
-const webdavBusy = ref(false)
+const webdavRunning = ref<'export' | 'import' | null>(null)
+const localImportBusy = ref(false)
+const backupBusy = ref(false)
+const importGuardVisible = ref(false)
+const importGuardBusy = ref(false)
+const pendingImportSource = ref<'file' | 'webdav' | null>(null)
+const pendingImportAccount = ref<WebdavAccount | null>(null)
 const webdavDialogError = ref('')
 const pendingWebdavAction = ref<'export' | 'import' | null>(null)
 const webdavForm = reactive({ server: '', username: '', password: '' })
 const webdavConfigured = computed(() => webdavAccount.value !== null)
+const webdavBusy = computed(() => webdavRunning.value !== null)
+const dataBusy = computed(() =>
+  backupBusy.value || localImportBusy.value || webdavBusy.value || webdavTesting.value)
 
 const sections = computed(() => {
   // t() 本身依赖 locale，locale 变化时 computed 自动重新求值
@@ -194,18 +237,39 @@ function buildConfigJson(): string {
   return JSON.stringify(config, null, 2)
 }
 
-function exportConfig(): void {
+/** downloadConfig 只负责生成本地 JSON 并触发下载；确认与提示由调用方决定。 */
+function downloadConfig(): void {
   const blob = new Blob([buildConfigJson()], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
   a.download = `managi-config-${new Date().getTime()}.json`
   a.click()
-  URL.revokeObjectURL(url)
-  handleMsg(t('settings.data.exportSuccess'))
+  // 立刻 revoke 在部分浏览器上会在下载真正开始前就掐掉句柄，留一拍更稳
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function importConfig(): void {
+async function handleBackupConfig(): Promise<void> {
+  if (dataBusy.value) return
+  backupBusy.value = true
+  try {
+    if (!(await confirm(t('settings.data.backupConfirm')))) return
+    downloadConfig()
+    handleMsg(t('settings.data.backupSuccess'))
+  } catch (error) {
+    handleError(`${t('settings.data.backupFailed')}：${toErrorMessage(error)}`)
+  } finally {
+    backupBusy.value = false
+  }
+}
+
+function startImportConfig(): void {
+  if (dataBusy.value) return
+  openImportGuard('file', null)
+}
+
+/** pickConfigFile 在用户已经确认「覆盖当前配置」之后才打开文件选择器。 */
+function pickConfigFile(): void {
   const input = document.createElement('input')
   input.type = 'file'
   input.accept = 'application/json'
@@ -218,13 +282,20 @@ function importConfig(): void {
       return
     }
     const reader = new FileReader()
-    reader.onerror = () => handleError(`${t('settings.data.importError')} ${toErrorMessage(reader.error)}`)
+    localImportBusy.value = true
+    reader.onerror = () => {
+      localImportBusy.value = false
+      handleError(`${t('settings.data.importError')} ${toErrorMessage(reader.error)}`)
+    }
     reader.onload = () => {
       try {
-        applyConfigText(reader.result as string)
+        if (typeof reader.result !== 'string') throw new Error(t('settings.data.importError'))
+        applyConfigText(reader.result)
         handleMsg(t('settings.data.importSuccess'))
       } catch (error) {
         handleError(toErrorMessage(error))
+      } finally {
+        localImportBusy.value = false
       }
     }
     reader.readAsText(file)
@@ -305,10 +376,60 @@ function applyConfig(raw: unknown): void {
   }
 }
 
+// ===== 配置导入护栏 =====
+
+function openImportGuard(source: 'file' | 'webdav', account: WebdavAccount | null): void {
+  pendingImportSource.value = source
+  pendingImportAccount.value = account
+  importGuardBusy.value = false
+  importGuardVisible.value = true
+}
+
+function cancelImportGuard(): void {
+  if (importGuardBusy.value) return
+  importGuardVisible.value = false
+  pendingImportSource.value = null
+  pendingImportAccount.value = null
+}
+
+async function proceedImport(withBackup: boolean): Promise<void> {
+  if (importGuardBusy.value) return
+  const source = pendingImportSource.value
+  const account = pendingImportAccount.value
+  if (!source) return
+  importGuardBusy.value = true
+  try {
+    if (withBackup) {
+      downloadConfig()
+      handleMsg(t('settings.data.importBackupDone'))
+    }
+  } catch (error) {
+    handleError(`${t('settings.data.importBackupFailed')}：${toErrorMessage(error)}`)
+    return
+  } finally {
+    importGuardBusy.value = false
+  }
+
+  importGuardVisible.value = false
+  pendingImportSource.value = null
+  pendingImportAccount.value = null
+
+  if (source === 'file') {
+    pickConfigFile()
+    return
+  }
+  if (!account) {
+    // 极端情况：护栏打开期间账号被另一个标签页清掉了，重新走一次账号配置
+    openWebdavDialog('import')
+    return
+  }
+  await executeWebdav('import', account)
+}
+
 // ===== WebDAV 备份 =====
 
 function startWebdav(action: 'export' | 'import'): void {
-  if (webdavBusy.value || webdavTesting.value) return
+  if (dataBusy.value) return
   // 以 localStorage 为准重新读一次：另一个标签页可能刚退出账号
   const saved = loadWebdavAccount()
   webdavAccount.value = saved
@@ -316,7 +437,18 @@ function startWebdav(action: 'export' | 'import'): void {
     openWebdavDialog(action)
     return
   }
-  void runWebdavAction(action, saved)
+  if (action === 'export') {
+    void startWebdavExport(saved)
+    return
+  }
+  openImportGuard('webdav', saved)
+}
+
+/** startWebdavExport 先确认会覆盖远端上一份，再真正上传。 */
+async function startWebdavExport(account: WebdavAccount): Promise<void> {
+  if (dataBusy.value) return
+  if (!(await confirm(t('settings.data.webdavExportConfirm')))) return
+  await executeWebdav('export', account)
 }
 
 function openWebdavDialog(action: 'export' | 'import'): void {
@@ -383,7 +515,13 @@ async function confirmWebdavAccount(): Promise<void> {
     const action = pendingWebdavAction.value
     pendingWebdavAction.value = null
     webdavForm.password = ''
-    if (action) await runWebdavAction(action, account)
+    // 先退出测试态，否则自动继续的动作会被 dataBusy 拦下
+    webdavTesting.value = false
+    if (action === 'export') {
+      void startWebdavExport(account)
+    } else if (action === 'import') {
+      openImportGuard('webdav', account)
+    }
   } catch (error) {
     webdavDialogError.value = `${t('settings.data.webdavTestFailed')}：${toErrorMessage(error)}`
   } finally {
@@ -391,8 +529,9 @@ async function confirmWebdavAccount(): Promise<void> {
   }
 }
 
-async function runWebdavAction(action: 'export' | 'import', account: WebdavAccount): Promise<void> {
-  webdavBusy.value = true
+async function executeWebdav(action: 'export' | 'import', account: WebdavAccount): Promise<void> {
+  if (webdavRunning.value) return
+  webdavRunning.value = action
   try {
     if (action === 'export') {
       // 每次 PUT 到同一个 /managi/config.json，服务端直接覆盖上一份
@@ -406,7 +545,7 @@ async function runWebdavAction(action: 'export' | 'import', account: WebdavAccou
   } catch (error) {
     handleError(`${t('settings.data.webdavOperationFailed')}：${webdavErrorMessage(toErrorMessage(error))}`)
   } finally {
-    webdavBusy.value = false
+    webdavRunning.value = null
   }
 }
 
@@ -419,7 +558,7 @@ function webdavErrorMessage(message: string): string {
 }
 
 async function logoutWebdav(): Promise<void> {
-  if (webdavBusy.value || webdavTesting.value) return
+  if (dataBusy.value) return
   if (!(await confirm(t('settings.data.webdavLogoutConfirm')))) return
   clearWebdavAccount()
   webdavAccount.value = null
@@ -434,11 +573,6 @@ function onWebdavStorage(event: StorageEvent): void {
 onMounted(() => window.addEventListener('storage', onWebdavStorage))
 onUnmounted(() => window.removeEventListener('storage', onWebdavStorage))
 
-function handleLanguageChange(): void {
-  locale.value = settingsStore.settings.language
-  localStorage.setItem('lang', settingsStore.settings.language)
-}
-
 /** M9：字体大小变更时走 store 的 clamp 逻辑，避免 v-model 直接写入绕过边界校验 */
 function onFontSizeChange(e: Event): void {
   const val = Number((e.target as HTMLInputElement).value)
@@ -448,14 +582,6 @@ function onFontSizeChange(e: Event): void {
 function onFontFamilyChange(e: Event): void {
   settingsStore.setTerminalFontFamily((e.target as HTMLSelectElement).value)
 }
-
-watch(
-  () => settingsStore.settings.language,
-  (lang) => {
-    locale.value = lang
-    localStorage.setItem('lang', lang)
-  },
-)
 </script>
 
 <style scoped>
@@ -581,6 +707,45 @@ watch(
 }
 
 .data-actions {
+  gap: 0.5rem;
+}
+
+.async-button {
+  gap: 0.35rem;
+}
+
+.config-import-dialog {
+  width: min(32rem, calc(100vw - 2rem));
+  padding: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.config-import-dialog h3 {
+  margin: 0;
+  font-size: 1rem;
+  color: var(--color-font-1);
+}
+
+.config-import-message {
+  margin: 0;
+  color: var(--color-font-2);
+  font-size: 0.9rem;
+  line-height: 1.6;
+}
+
+.config-import-hint {
+  margin: 0;
+  color: var(--color-font-3);
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.config-import-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 0.5rem;
 }
 
